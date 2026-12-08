@@ -1106,8 +1106,15 @@ kernel void lm_attn_merge(constant DecodeArgs &p [[buffer(0)]],
         l += lc * wc;
     }
     l = tg_sum(l, red + 4, d, 128);
+    // the loads go out eight at a time; the sum keeps its chunk order
     float acc = 0.0f;
-    for (int c = 0; c < p.chunks; ++c) acc += ph[c * 130 + d] * w[c];
+    int c = 0;
+    for (; c + 8 <= p.chunks; c += 8) {
+        float v[8];
+        UNROLL for (int j = 0; j < 8; ++j) v[j] = ph[(c + j) * 130 + d];
+        UNROLL for (int j = 0; j < 8; ++j) acc += v[j] * w[c + j];
+    }
+    for (; c < p.chunks; ++c) acc += ph[c * 130 + d] * w[c];
     out[h * 128 + d] = acc / l;
 }
 
