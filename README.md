@@ -52,9 +52,9 @@ bound as one Metal buffer), `vocab.bin` and `generation.json`.
 
 | Lane | Language model | Size |
 |---|---|---|
-| `f16` | F16, the checkpoint itself | 6.38 GB |
-| `q8` | INT8 matrices, one F32 scale per row | 3.60 GB |
-| `q4e` | routed experts INT4 in groups of 32, the rest as `q8` | 2.58 GB |
+| `f16` | F16, the checkpoint itself | 6.69 GB |
+| `q8` | INT8 matrices, one F32 scale per row | 3.77 GB |
+| `q4e` | routed experts INT4 in groups of 32, the rest as `q8` | 2.70 GB |
 
 The vision tower and projector stay F16 in every lane. Releases ship `q8`.
 
