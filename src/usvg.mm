@@ -312,7 +312,7 @@ static void encode_vision(Session &S, id<MTLBuffer> img, id<MTLBuffer> proj_out,
             AttnArgs a{N, 12, 3 * C, 0.125f, 1, 128};
             S.run("sam_relpos", MTLSizeMake(1, N, 12), MTLSizeMake(128, 1, 1),
                   {V(a), B(qkv), S.W(p + "relh"), S.W(p + "relw"), B(relh), B(relw)});
-            S.run("attn_d64", MTLSizeMake(N / 64, 12, 1), MTLSizeMake(64, 1, 1),
+            S.run("attn_flash64", MTLSizeMake(N / 16, 12, 1), MTLSizeMake(128, 1, 1),
                   {V(a), B(qkv), B(relh), B(relw), B(att)});
         } else {
             SamAttnArgs a{128, 12, 14, 10, 0.125f};
@@ -357,8 +357,8 @@ static void encode_vision(Session &S, id<MTLBuffer> img, id<MTLBuffer> proj_out,
         S.layernorm(cx, T, D, p + "ln1", 1e-5f, xn, nil);
         S.vgemm(xn, T, 3 * D, D, p + "qkv.w", (p + "qkv.b").c_str(), qkv, true, false);
         AttnArgs a{T, 16, 3 * D, 0.125f, 0, 1};
-        S.run("attn_d64", MTLSizeMake((T + 63) / 64, 16, 1), MTLSizeMake(64, 1, 1),
-              {V(a), B(qkv), B(qkv), B(qkv), B(att)});
+        S.run("attn_flash64", MTLSizeMake((T + 15) / 16, 16, 1), MTLSizeMake(128, 1, 1),
+              {V(a), B(qkv), NIL, NIL, B(att)});
         S.vgemm(att, T, D, D, p + "out.w", (p + "out.b").c_str(), cx, false, true);
         S.layernorm(cx, T, D, p + "ln2", 1e-5f, xn, nil);
         S.vgemm(xn, T, 4 * D, D, p + "fc1.w", (p + "fc1.b").c_str(), hid, true, false, USVG_ACT_QUICK_GELU);
@@ -469,13 +469,25 @@ static void prefill(Session &S, LmState &L, id<MTLBuffer> proj, std::vector<int>
         S.run("gather_rows", MTLSizeMake(H / 256, T * K, 1), MTLSizeMake(256, 1, 1),
               {B(xh), B(perm), B(xs), V(rows_shape)});
         const Weight egu = S.matrix(p + "experts.gate_up"), edn = S.matrix(p + "experts.down");
+        // one dispatch per expert matrix over every (expert, 64-row block)
+        id<MTLBuffer> tiles = S.buf(("lm.tiles" + std::to_string(l)).c_str(), size_t(T * K / 64 + E) * 16);
+        int *tl = (int *)tiles.contents, nt = 0;
         for (int e = 0; e < E; ++e)
-            if (count[e]) S.expert_gemm(xs, size_t(start[e]) * H * 2, count[e], 2 * I, H, egu, e, gu, size_t(start[e]) * 2 * I * 4);
+            for (int m0 = 0; m0 < count[e]; m0 += 64) {
+                tl[nt * 4] = e; tl[nt * 4 + 1] = start[e] + m0; tl[nt * 4 + 2] = std::min(64, count[e] - m0); tl[nt * 4 + 3] = 0;
+                ++nt;
+            }
+        auto grouped = [&](id<MTLBuffer> A, int n, int k, const Weight &w, id<MTLBuffer> D) {
+            if (w.q4) fail("the grouped expert GEMM serves the q8 and f16 lanes");
+            GemmArgs g{0, n, k, k, n, 0, w.q ? 1 : 0, 0, 0};
+            S.run(w.q ? "gemm_grouped_q_f" : "gemm_grouped_h_f", MTLSizeMake((n + 127) / 128, nt, 1), MTLSizeMake(128, 1, 1),
+                  {V(g), B(A), B(S.pack.buf, w.w), w.q ? B(S.pack.buf, w.s) : NIL, B(tiles), B(D)});
+        };
+        grouped(xs, 2 * I, H, egu, gu);
         const int act_shape[2] = {T * K, I};
         S.run("swiglu_rows", MTLSizeMake((I + 255) / 256, T * K, 1), MTLSizeMake(256, 1, 1),
               {B(gu), B(act), V(act_shape)});
-        for (int e = 0; e < E; ++e)
-            if (count[e]) S.expert_gemm(act, size_t(start[e]) * I * 2, count[e], H, I, edn, e, ys, size_t(start[e]) * H * 4);
+        grouped(act, H, I, edn, ys);
         id<MTLBuffer> sgu = S.buf("lm.sgu", size_t(T) * 2 * SI * 4);
         id<MTLBuffer> sact = S.buf("lm.sact", size_t(T) * SI * 2);
         id<MTLBuffer> sh = S.buf("lm.sh", size_t(T) * H * 4);

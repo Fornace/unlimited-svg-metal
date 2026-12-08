@@ -129,6 +129,50 @@ GEMM_INST("gemm_h_h_h", half, half, half)
 GEMM_INST("gemm_h_q_f", half, int8_t, float)
 GEMM_INST("gemm_h_q_h", half, int8_t, half)
 
+// Grouped expert GEMM: every (expert, 64-row block) of the routed rows in one dispatch.
+// tiles[y] = (expert, first row, rows); A rows and D rows are in expert order, W is the stacked
+// [experts][n][k] matrix with per-row scales [experts][n]. Grid: (ceil(n / 128), tiles) of 128.
+template <typename WT, typename DT>
+kernel void gemm_grouped(constant GemmArgs &p [[buffer(0)]],
+                         device half *A [[buffer(1)]],
+                         device WT *W [[buffer(2)]],
+                         device const float *scale [[buffer(3)]],
+                         device const int4 *tiles [[buffer(4)]],
+                         device DT *D [[buffer(5)]],
+                         uint2 tile [[threadgroup_position_in_grid]]) {
+    constexpr int TM = 64, TN = 128;
+    const int4 t = tiles[tile.y];
+    const int e = t.x, row0 = t.y, rows = t.z;
+    auto a = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        A + ulong(row0) * p.lda, dextents<int32_t, 2>(p.k, rows), array<int32_t, 2>({1, p.lda}));
+    auto w = tensor<device WT, dextents<int32_t, 2>, tensor_inline>(
+        W + ulong(e) * p.n * p.k, dextents<int32_t, 2>(p.k, p.n));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, dynamic_length_v<int>, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    const int n0 = int(tile.x) * TN;
+    auto wt = w.slice(0, n0);
+    auto acc = op.template get_destination_cooperative_tensor<no_as<decltype(a)>, no_as<decltype(wt)>, float>();
+    UNROLL for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    op.run(a, wt, acc);
+    device const float *se = scale ? scale + ulong(e) * p.n : nullptr;
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto c = acc.get_multidimensional_index(i);
+        const int n = n0 + int(c[0]), m = int(c[1]);
+        if (n >= p.n || m >= rows) continue;
+        float v = acc[i];
+        if (se) v *= se[n];
+        D[ulong(row0 + m) * p.ldd + n] = DT(v);
+    }
+}
+template [[host_name("gemm_grouped_q_f")]] kernel void gemm_grouped<int8_t, float>(
+    constant GemmArgs &, device half *, device int8_t *, device const float *, device const int4 *, device float *, uint2);
+template [[host_name("gemm_grouped_h_f")]] kernel void gemm_grouped<half, float>(
+    constant GemmArgs &, device half *, device half *, device const float *, device const int4 *, device float *, uint2);
+
 // ---------------------------------------------------------------------------------------------
 // Norms (one threadgroup per row)
 // ---------------------------------------------------------------------------------------------
@@ -395,6 +439,132 @@ kernel void attn_d64(constant AttnArgs &p [[buffer(0)]],
     device half *op = out + ulong(q) * C + h * D;
     const float inv = 1.0f / l;
     UNROLL for (int d = 0; d < D; ++d) op[d] = half(acc[d] * inv);
+}
+
+// Dense attention on the tensor units, head dim 64: SAM global layers (with the decomposed
+// relative positions relh[h][q][ky] + relw[h][q][kx] on the 128 grid) and CLIP (rel = 0).
+// One threadgroup per 16 queries of one head; its 4 simdgroups take every 4th block of 64 keys,
+// each with its own online softmax, then merge. S = (q . k) * scale + bias in FP32, P rounds to
+// half for P . V, the row sum adds the same half P. qkv: [tokens][ld] half ([q | k | v]).
+// Grid: (ceil(tokens / 16), heads) threadgroups of 128.
+namespace fa {
+constant constexpr int BQ = 16, BK = 64, HD = 64;
+constant constexpr auto kS = matmul2d_descriptor(BQ, BK, HD, false, true, false);
+constant constexpr auto kO = matmul2d_descriptor(BQ, HD, BK, false, false, false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+using DevH = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void attn_flash64(constant AttnArgs &p [[buffer(0)]],
+                  device half *qkv [[buffer(1)]],
+                  device const float *relh [[buffer(2)]],
+                  device const float *relw [[buffer(3)]],
+                  device half *out [[buffer(4)]],
+                  uint2 tg [[threadgroup_position_in_grid]],
+                  uint tid [[thread_index_in_threadgroup]],
+                  ushort sg [[simdgroup_index_in_threadgroup]],
+                  ushort lane [[thread_index_in_simdgroup]]) {
+    using namespace fa;
+    const int h = int(tg.y), r0 = int(tg.x) * BQ, nq = min(BQ, p.tokens - r0), C = p.heads * HD;
+    threadgroup float scratch[2 * BQ * 128];   // relh and relw rows, then the four partial outputs
+    threadgroup float (*bias_h)[128] = (threadgroup float (*)[128])&scratch[0];
+    threadgroup float (*bias_w)[128] = (threadgroup float (*)[128])&scratch[BQ * 128];
+    threadgroup half prob[4][BQ][BK];
+    threadgroup float rowMax[4][BQ], rowM[4][BQ], rowL[4][BQ], rowC[4][BQ];
+    if (p.rel) {
+        for (int i = tid; i < BQ * 128; i += 128) {
+            const int r = i / 128, c = i % 128;
+            const ulong o = (ulong(h) * p.tokens + min(r0 + r, p.tokens - 1)) * 128 + c;
+            bias_h[r][c] = relh[o];
+            bias_w[r][c] = relw[o];
+        }
+    }
+    if (lane < BQ) { rowM[sg][lane] = -FLT_MAX; rowL[sg][lane] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    matmul2d<kS, execution_simdgroup> opS;
+    matmul2d<kO, execution_simdgroup> opO;
+    auto cS = opS.get_destination_cooperative_tensor<DevH, DevH, float>();
+    auto cMax = opS.get_row_reduction_destination_cooperative_tensor<DevH, DevH, float>();
+    auto cP = opO.get_left_input_cooperative_tensor<half, half, float>();
+    auto cO = opO.get_destination_cooperative_tensor<no_as<decltype(cP)>, DevH, float>();
+    UNROLL for (ushort e = 0; e < cO.get_capacity(); ++e)
+        if (cO.is_valid_element(e)) cO[e] = 0.0f;
+    const float l2e = M_LOG2E_F, sc = p.scale * M_LOG2E_F;
+    DevH tQ(qkv + ulong(r0) * p.ld + h * HD, dextents<int32_t, 2>(HD, nq), array<int32_t, 2>{1, p.ld});
+    for (int k0 = int(sg) * BK; k0 < p.tokens; k0 += 4 * BK) {
+        const int nk = min(BK, p.tokens - k0);
+        DevH tK(qkv + ulong(k0) * p.ld + C + h * HD, dextents<int32_t, 2>(HD, nk), array<int32_t, 2>{1, p.ld});
+        opS.run(tQ, tK, cS);
+        const int ky = k0 >> 7, kx0 = k0 & 127;
+        UNROLL for (ushort e = 0; e < cS.get_capacity(); ++e) {
+            if (!cS.is_valid_element(e)) continue;
+            const auto xy = cS.get_multidimensional_index(e);
+            const int col = xy[0], r = xy[1];
+            float v = cS[e] * sc;
+            if (p.rel) v += (bias_h[r][ky] + bias_w[r][kx0 + col]) * l2e;
+            cS[e] = (r < nq && col < nk) ? v : -INFINITY;
+        }
+        reduce_rows(cS, cMax, reduction_operation::max, -FLT_MAX);
+        tensor<threadgroup float, dextents<int32_t, 1>, tensor_inline> tMax(&rowMax[sg][0], dextents<int32_t, 1>(BQ));
+        cMax.store(tMax);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane < BQ) {
+            const float oldM = rowM[sg][lane], newM = max(oldM, rowMax[sg][lane]);
+            rowC[sg][lane] = precise::exp2(oldM - newM);
+            rowM[sg][lane] = newM;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (ushort e = 0; e < cS.get_capacity(); ++e) {
+            if (!cS.is_valid_element(e)) continue;
+            const auto xy = cS.get_multidimensional_index(e);
+            prob[sg][xy[1]][xy[0]] = half(precise::exp2(cS[e] - rowM[sg][xy[1]]));
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane < BQ) {
+            float s4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            UNROLL for (short c = 0; c < 4; ++c)
+                UNROLL for (short j = 0; j < 16; ++j) s4[c] += float(prob[sg][lane][c * 16 + j]);
+            rowL[sg][lane] = fma(rowL[sg][lane], rowC[sg][lane], (s4[0] + s4[1]) + (s4[2] + s4[3]));
+        }
+        UNROLL for (ushort e = 0; e < cP.get_capacity(); ++e) {
+            if (!cP.is_valid_element(e)) continue;
+            const auto xy = cP.get_multidimensional_index(e);
+            cP[e] = prob[sg][xy[1]][xy[0]];
+        }
+        UNROLL for (ushort e = 0; e < cO.get_capacity(); ++e) {
+            if (!cO.is_valid_element(e)) continue;
+            const auto xy = cO.get_multidimensional_index(e);
+            cO[e] *= rowC[sg][xy[1]];
+        }
+        DevH tV(qkv + ulong(k0) * p.ld + 2 * C + h * HD, dextents<int32_t, 2>(HD, nk), array<int32_t, 2>{1, p.ld});
+        opO.run(cP, tV, cO);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // merge the four key quarters: partial O into the bias rows, then one output per thread pair
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float (*part)[BQ][HD] = (threadgroup float (*)[BQ][HD])&scratch[0];   // [4][16][64]
+    UNROLL for (ushort e = 0; e < cO.get_capacity(); ++e) {
+        if (!cO.is_valid_element(e)) continue;
+        const auto xy = cO.get_multidimensional_index(e);
+        part[sg][xy[1]][xy[0]] = cO[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = tid; i < BQ * HD; i += 128) {
+        const int r = i / HD, d = i % HD;
+        if (r >= nq) continue;
+        float M = -FLT_MAX;
+        UNROLL for (int s = 0; s < 4; ++s) M = max(M, rowM[s][r]);
+        float L = 0.0f, acc = 0.0f;
+        UNROLL for (int s = 0; s < 4; ++s) {
+            if (rowL[s][r] == 0.0f) continue;
+            const float c = precise::exp2(rowM[s][r] - M);
+            L = fma(rowL[s][r], c, L);
+            acc = fma(part[s][r][d], c, acc);
+        }
+        out[ulong(r0 + r) * C + h * HD + d] = half(acc / L);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
