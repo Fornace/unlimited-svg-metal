@@ -30,15 +30,20 @@ complete tag, open elements closed, framed), which is how a host draws the SVG w
   2048 on gray 127 (`src/image_prep.h`). Transparent pixels are composited over white.
 - Vision runs in F16 GEMMs on the tensor units (MPP `matmul2d`) with an F32 residual stream, exact
   GELU, windowed and global SAM attention with decomposed relative positions, CLIP-L with quick GELU.
-- Prefill runs the 1,060-token prompt as GEMMs; routed experts run as one GEMM per expert over its
-  tokens.
+  SAM's four global layers and CLIP attend on the tensor units too (`attn_flash64`): 16 queries of
+  one head per threadgroup, Q.K and P.V as `matmul2d`, an F32 online softmax with P rounded to F16.
+- Prefill runs the 1,060-token prompt as GEMMs; routed experts run as one grouped GEMM per expert
+  matrix over every (expert, 64-row block).
 - Decode never waits on the host: each step reads its input token from a GPU buffer and writes the
   next one, steps are encoded 16 to a command buffer with two in flight (ordered by one `MTLEvent`),
   and the host only reads the finished tokens. A step is 86 dispatches: per layer the RMSNorm, q|k|v
   projection, RoPE and cache write are one kernel, then split-K attention (one 32-key block per
   simdgroup up to 8,192 keys) and its merge, the output projection, the router with its RMSNorm (one
   threadgroup per expert), routed plus shared gate/up in one kernel that also picks the top 6
-  experts, and down with the weighted sum.
+  experts, and down with the weighted sum. The cache keeps keys in F16 and values in int8 with one
+  scale per (layer, head, position): int8 keys, with one scale per row or per 32 dimensions, moved
+  the charts' next-token distributions ten times farther from the F16 weights than `q8` does, while
+  int8 values leave them as close as the F16 cache.
 - Decoding follows the card: greedy on flat graphics, temperature 0.5 with top-k 50 on photos and
   other continuous-tone pictures, where greedy decoding can repeat one shape until the budget runs
   out. A picture is flat when at least 90% of it, averaged to about 256 px, falls in its 8 most
@@ -68,9 +73,13 @@ the M5 Max (`~/works/artifacts/unlimited-svg/eval-20261208/`):
 | `q4e` | 0.861 | 7 of 8, one with broken markup | 286 tokens/s |
 
 `q8` draws like `f16`; `q4e` wrote malformed markup on the line chart and moves prefill logits to
-cosine 0.83 against FP32. Those runs predate the decode work below; at the card's settings `q8`
-finishes all 8, and decodes 537 to 550 tokens/s on charts and 396 to 512 tokens/s on photos, whose
-drawings run 2,700 to 11,300 tokens. Vision takes 1.1 s and prefill 0.15 to 0.2 s.
+cosine 0.83 against FP32. Those runs predate the decode work below. At the card's settings `q8`
+finishes all 8; a fresh `unlimited-svg trace` takes 0.84 to 1.39 s on the charts, with vision 0.28 s
+and prefill 0.09 s on every picture (0.22 s and 0.05 s in a warm session). Decode runs 533 to 574
+tokens/s on the charts and 431 to 496 tokens/s on the photos, whose sampled drawings run 2,700 to
+22,000 tokens across seeds. Decode is memory bound: a step reads 577 MB of `q8` weights and 46,560
+bytes of cache per position, 1.24 ms at 1,500 positions and 2.18 ms at 12,000 at the measured
+520 GB/s, and takes 1.74 and 2.70 ms.
 
 ## Parity and scoring
 
