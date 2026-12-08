@@ -15,7 +15,7 @@ typedef struct usvg_session usvg_session;
 
 typedef struct {
     int max_new_tokens;   // 0: the card's max_new_tokens
-    float temperature;    // < 0: the card's temperature; 0: greedy
+    float temperature;    // < 0: the card's temperature for this kind of picture; 0: greedy
     uint32_t seed;
 } usvg_settings;
 
@@ -24,6 +24,7 @@ typedef struct {
     int prompt_tokens;
     int new_tokens;
     int finished;         // 1: the model closed the drawing (EOS); 0: budget or stop
+    float temperature;    // the temperature decoding used
     // The picture's rectangle as fractions of the model's square canvas (the padding is outside).
     double content_x, content_y, content_w, content_h;
 } usvg_stats;

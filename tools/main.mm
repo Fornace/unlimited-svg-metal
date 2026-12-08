@@ -130,9 +130,9 @@ int main(int argc, char **argv) {
         const double tps = stats.decode_ms > 0 ? stats.new_tokens / (stats.decode_ms / 1000.0) : 0;
         printf("{\"prepare_ms\":%.1f,\"vision_ms\":%.1f,\"prefill_ms\":%.1f,\"decode_ms\":%.1f,"
                "\"prompt_tokens\":%d,\"new_tokens\":%d,\"finished\":%d,\"tokens_per_s\":%.1f,"
-               "\"svg_bytes\":%zu}\n",
+               "\"temperature\":%.2f,\"svg_bytes\":%zu}\n",
                stats.prepare_ms, stats.vision_ms, stats.prefill_ms, stats.decode_ms, stats.prompt_tokens,
-               stats.new_tokens, stats.finished, tps, len);
+               stats.new_tokens, stats.finished, tps, stats.temperature, len);
         usvg_session_close(s);
         return 0;
     }

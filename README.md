@@ -33,10 +33,17 @@ complete tag, open elements closed, framed), which is how a host draws the SVG w
 - Prefill runs the 1,060-token prompt as GEMMs; routed experts run as one GEMM per expert over its
   tokens.
 - Decode never waits on the host: each step reads its input token from a GPU buffer and writes the
-  next one, steps are encoded 16 to a command buffer with two in flight, and the host only reads the
-  finished tokens. A step is 86 dispatches: per layer the RMSNorm, q|k|v projection, RoPE and cache
-  write are one kernel, then split-K attention and its merge, the output projection, the router with
-  its RMSNorm, routed plus shared gate/up in one kernel, and down with the weighted sum.
+  next one, steps are encoded 16 to a command buffer with two in flight (ordered by one `MTLEvent`),
+  and the host only reads the finished tokens. A step is 86 dispatches: per layer the RMSNorm, q|k|v
+  projection, RoPE and cache write are one kernel, then split-K attention (one 32-key block per
+  simdgroup up to 8,192 keys) and its merge, the output projection, the router with its RMSNorm (one
+  threadgroup per expert), routed plus shared gate/up in one kernel that also picks the top 6
+  experts, and down with the weighted sum.
+- Decoding follows the card: greedy on flat graphics, temperature 0.5 with top-k 50 on photos and
+  other continuous-tone pictures, where greedy decoding can repeat one shape until the budget runs
+  out. A picture is flat when at least 90% of it, averaged to about 256 px, falls in its 8 most
+  common colors at 4 bits per channel (diagrams and charts measure 98 to 99%, photos and renders 20
+  to 86%). Sampling is seeded, so a picture always gives the same drawing.
 
 ## Lanes
 
@@ -49,13 +56,31 @@ bound as one Metal buffer), `vocab.bin` and `generation.json`.
 | `q8` | INT8 matrices, one F32 scale per row | 3.60 GB |
 | `q4e` | routed experts INT4 in groups of 32, the rest as `q8` | 2.58 GB |
 
-The vision tower and projector stay F16 in every lane.
+The vision tower and projector stay F16 in every lane. Releases ship `q8`.
+
+On 8 pictures (4 flat graphics, 4 photos and renders) with greedy decoding up to 12,000 tokens on
+the M5 Max (`~/works/artifacts/unlimited-svg/eval-20261208/`):
+
+| Lane | Mean SSIM of the rendered drawing | Finished | Decode, all runs |
+|---|---|---|---|
+| `f16` | 0.852 | 7 of 8 | 216 tokens/s |
+| `q8` | 0.859 | 6 of 8 | 270 tokens/s |
+| `q4e` | 0.861 | 7 of 8, one with broken markup | 286 tokens/s |
+
+`q8` draws like `f16`; `q4e` wrote malformed markup on the line chart and moves prefill logits to
+cosine 0.83 against FP32. Those runs predate the decode work below; at the card's settings `q8`
+finishes all 8, and decodes 537 to 550 tokens/s on charts and 396 to 512 tokens/s on photos, whose
+drawings run 2,700 to 11,300 tokens. Vision takes 1.1 s and prefill 0.15 to 0.2 s.
 
 ## Parity and scoring
 
 - `scripts/reference.py` runs the released PyTorch code in FP32 and saves the prepared pixels,
   prompt ids, SAM, CLIP and projector features, prefill logits and greedy tokens.
-- `unlimited-svg trace --dump DIR` writes the same tensors; `scripts/parity.py REF.npz DIR` compares.
+- `unlimited-svg trace --dump DIR` writes the same tensors and the first four decode steps' logits;
+  `scripts/parity.py REF.npz DIR` compares. In `f16`, SAM, CLIP and projector features match the
+  FP32 reference to cosine 0.99999 and prefill and step logits to 0.999993 or better, and greedy
+  tokens match 128 of 128 (sample) and 256 of 256 (line chart); on the flowchart they part at token
+  38, where the reference's top two logits are 0.13 apart.
 - `scripts/score.py` rasterizes drawings with AppKit (`build/svg-render`) and reports SSIM and PSNR
   against the picture.
 

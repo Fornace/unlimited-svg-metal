@@ -2,6 +2,7 @@
 // bicubic resampling (Pillow's fixed-point 8-bit path, horizontal pass first) on gray, then
 // (x / 255 - 0.5) / 0.5 into CHW floats. Transparent pixels are composited over white first.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -152,6 +153,33 @@ inline Placement prepare_rgba8(const uint8_t *rgba, int width, int height, int s
                 out[c * plane + size_t(y + p.y) * size + (x + p.x)] = (v - 0.5f) / 0.5f;
             }
     return p;
+}
+
+// True for flat graphics (diagrams, charts, logos, UI): at least 90% of the picture, averaged to
+// about 256 px on its long side and composited over white, falls in its 8 most common colors at
+// 4 bits per channel. Photos, renders and gradient art measure 20 to 86%.
+inline bool is_graphic(const uint8_t *rgba, int width, int height, int stride) {
+    const int block = std::max(1, (std::max(width, height) + 255) / 256);
+    std::vector<int> count(4096, 0);
+    int cells = 0;
+    for (int by = 0; by < height; by += block)
+        for (int bx = 0; bx < width; bx += block) {
+            double sum[3] = {0, 0, 0};
+            int n = 0;
+            for (int y = by; y < std::min(height, by + block); ++y)
+                for (int x = bx; x < std::min(width, bx + block); ++x, ++n) {
+                    const uint8_t *p = rgba + size_t(y) * stride + size_t(x) * 4;
+                    for (int c = 0; c < 3; ++c) sum[c] += (p[c] * p[3] + 255.0 * (255 - p[3])) / 255.0;
+                }
+            int key = 0;
+            for (int c = 0; c < 3; ++c) key = (key << 4) | (std::min(255, int(sum[c] / n + 0.5)) >> 4);
+            ++count[key];
+            ++cells;
+        }
+    std::partial_sort(count.begin(), count.begin() + 8, count.end(), std::greater<int>());
+    int top = 0;
+    for (int i = 0; i < 8; ++i) top += count[i];
+    return top >= 0.9 * cells;
 }
 
 }  // namespace usvg

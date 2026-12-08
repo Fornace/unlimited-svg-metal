@@ -297,7 +297,8 @@ def write_generation(hf, path):
         "eos": 1,
         "context": 32768,
         "max_new_tokens": 30000,
-        "temperature": 0.0,
+        "temperature": {"graphics": 0.0, "photos": 0.5},
+        "top_k": 50,
         "svg_canvas": 1024,
     }
     Path(path).write_text(json.dumps(card, indent=2) + "\n")

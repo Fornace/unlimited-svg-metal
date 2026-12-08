@@ -65,6 +65,7 @@ struct DecodeArgs {
     int chunks;        // attention partial chunks
     float temperature;
     USVG_U32 seed;
+    int top_k;         // sampling draws from the top_k logits
 };
 
 struct RouteArgs {

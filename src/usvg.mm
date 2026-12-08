@@ -138,7 +138,8 @@ struct Session {
 
     // card
     int image_size = 2048, grid = 32, eos = 1, context = 32768, max_new = 30000, bos = 0, image_token = 0;
-    float temperature = 0.0f;
+    float graphics_temperature = 0.0f, photos_temperature = 0.0f;  // the card's, by kind of picture
+    int top_k = 50;
     std::vector<int> after;
     std::vector<uint32_t> vocab_off;
     std::string vocab_bytes;
@@ -443,7 +444,7 @@ static void prefill(Session &S, LmState &L, id<MTLBuffer> proj, std::vector<int>
         id<MTLBuffer> rwt = S.buf("lm.rwt", size_t(T) * K * 4);
         RouteArgs ra{T, E, K, H};
         S.run("lm_router", MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1),
-              {V(ra), B(xf), S.W(p + "router"), B(rid), B(rwt), NIL, NIL});
+              {V(ra), B(xf), S.W(p + "router"), B(rid), B(rwt)});
         S.finish();
         const int *r = (const int *)rid.contents;
         std::vector<int> count(E, 0), start(E + 1, 0);
@@ -494,7 +495,7 @@ static void prefill(Session &S, LmState &L, id<MTLBuffer> proj, std::vector<int>
     S.run(std::string("gemv_") + head.suffix(), MTLSizeMake(129280 / 8, 1, 1), MTLSizeMake(256, 1, 1),
           {V(ga), B(S.pack.buf, head.w), S.scales(head), B(h, size_t(T - 1) * H * 4), B(logits), NIL, S.W("lm.norm")},
           H * 4);
-    DecodeArgs da{T, -1, 0, L.max_ctx, 1, temperature, seed};
+    DecodeArgs da{T, -1, 0, L.max_ctx, 1, temperature, seed, S.top_k};
     const int vocab = 129280;
     S.run("lm_pick", MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1), {V(da), B(logits), V(vocab), B(L.tokens)});
     S.finish();
@@ -515,13 +516,16 @@ static void encode_step(Session &S, LmState &L, int step, int pos, float tempera
     id<MTLBuffer> ao = S.buf("d.ao", H * 4);
     id<MTLBuffer> rid = S.buf("d.rid", K * 4);
     id<MTLBuffer> rwt = S.buf("d.rwt", K * 4);
+    id<MTLBuffer> rlg = S.buf("d.rlg", 64 * 4);
     id<MTLBuffer> act = S.buf("d.act", DI * 4);
     id<MTLBuffer> act_sh = S.buf("d.act_sh", SI * 4);
     id<MTLBuffer> logits = S.buf("d.logits", size_t(129280) * 4);
     const int keys = pos + 1;
-    const int chunks = std::max(1, std::min(64, (keys + 255) / 256));
-    id<MTLBuffer> part = S.buf("d.part", size_t(10) * 64 * 130 * 4);
-    DecodeArgs da{pos, step, 0, L.max_ctx, chunks, temperature, seed};
+    // Split-K attention: one 32-key block per simdgroup up to 8,192 keys, so the cache spreads
+    // over the whole GPU.
+    const int chunks = std::max(1, std::min(256, (keys + 31) / 32));
+    id<MTLBuffer> part = S.buf("d.part", size_t(10) * 256 * 130 * 4);
+    DecodeArgs da{pos, step, 0, L.max_ctx, chunks, temperature, seed, S.top_k};
     auto at = [&](size_t off) { return B(S.pack.buf, off); };
 
     const Weight emb = S.matrix("lm.embed");
@@ -552,13 +556,14 @@ static void encode_step(Session &S, LmState &L, int step, int pos, float tempera
             continue;
         }
         RouteArgs ra{1, 64, K, H};
-        S.run("lm_router", MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1),
-              {V(ra), B(x), S.W(p + "router"), B(rid), B(rwt), S.W(p + "ln2"), B(xn)});
+        S.run("dec_router", MTLSizeMake(64, 1, 1), MTLSizeMake(256, 1, 1),
+              {V(ra), B(x), S.W(p + "router"), B(rlg), S.W(p + "ln2"), B(xn)});
         const Weight egu = S.matrix(p + "experts.gate_up"), edn = S.matrix(p + "experts.down");
         const Weight sgu = S.matrix(p + "shared.gate_up"), sdn = S.matrix(p + "shared.down");
         MoeArgs ma{1, I, SI, H, K};
         S.run(std::string("moe_gate_up_") + egu.suffix(), MTLSizeMake(I / 8, K + 2, 1), MTLSizeMake(256, 1, 1),
-              {V(ma), at(egu.w), S.scales(egu), at(sgu.w), S.scales(sgu), B(xn), B(rid), B(act), B(act_sh)});
+              {V(ma), at(egu.w), S.scales(egu), at(sgu.w), S.scales(sgu), B(xn), B(rlg), B(act), B(act_sh), B(rid),
+               B(rwt)});
         S.run(std::string("moe_down_") + edn.suffix(), MTLSizeMake(H / 8, 1, 1), MTLSizeMake(256, 1, 1),
               {V(ma), at(edn.w), S.scales(edn), at(sdn.w), S.scales(sdn), B(act), B(act_sh), B(rid), B(rwt), B(x)});
     }
@@ -619,7 +624,12 @@ extern "C" int usvg_session_open(const char *dir, const char *lane, usvg_session
             S.eos = [card[@"eos"] intValue];
             S.context = [card[@"context"] intValue];
             S.max_new = [card[@"max_new_tokens"] intValue];
-            S.temperature = [card[@"temperature"] floatValue];
+            // {"graphics": t, "photos": t}: the card keeps detail on flat graphics and samples photos,
+            // where greedy decoding can repeat one shape until the budget runs out.
+            NSDictionary *temps = card[@"temperature"];
+            S.graphics_temperature = [temps[@"graphics"] floatValue];
+            S.photos_temperature = [temps[@"photos"] floatValue];
+            if (card[@"top_k"]) S.top_k = [card[@"top_k"] intValue];
             NSDictionary *prompt = card[@"prompt"];
             S.bos = [prompt[@"bos"] intValue];
             S.image_token = [prompt[@"image_token"] intValue];
@@ -689,7 +699,9 @@ extern "C" int usvg_trace_rgba8(usvg_session *s, const uint8_t *rgba, int width,
         try {
             Session &S = s->S;
             usvg_stats st{};
-            const float temperature = settings && settings->temperature >= 0 ? settings->temperature : S.temperature;
+            const float temperature = settings && settings->temperature >= 0 ? settings->temperature
+                : usvg::is_graphic(rgba, width, height, stride) ? S.graphics_temperature : S.photos_temperature;
+            st.temperature = temperature;
             const uint32_t seed = settings ? settings->seed : 0;
             const int prompt = S.prompt_tokens();
             int budget = settings && settings->max_new_tokens > 0 ? settings->max_new_tokens : S.max_new;

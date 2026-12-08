@@ -582,22 +582,60 @@ kernel void swiglu_rows(device const float *in [[buffer(0)]],
 // Router: softmax over 64 expert logits (F32 weights, F32 input), greedy top-k, weights are the
 // raw softmax probabilities (norm_topk_prob = false, routed_scaling_factor = 1).
 // One threadgroup of 256 threads per token.
+// Softmax over 64 router logits (a = experts 0..31, b = 32..63, one per lane), then the top_k
+// experts and their probabilities. The lower expert index wins a tie, like torch.topk.
+template <typename IP, typename FP>
+static inline void softmax_topk(float a, float b, int top_k, ushort lane, IP ids, FP wts) {
+    const float mx = simd_max(max(a, b));
+    a = precise::exp(a - mx);
+    b = precise::exp(b - mx);
+    const float sum = simd_sum(a + b);
+    a /= sum;
+    b /= sum;
+    for (int k = 0; k < top_k; ++k) {
+        float v = a; int idx = lane;
+        if (b > a) { v = b; idx = lane + 32; }
+        const float best = simd_max(v);
+        const int pick = simd_min(v == best ? idx : 1 << 30);
+        if (lane == 0) { ids[k] = pick; wts[k] = best; }
+        if (pick == lane) a = -1.0f;
+        if (pick == lane + 32) b = -1.0f;
+    }
+}
+
+// Decode: RMSNorm x into x_out, then the 64 router logits, one threadgroup each. moe_gate_up picks
+// the experts from them.
+kernel void dec_router(constant RouteArgs &p [[buffer(0)]],
+                       device const float *x [[buffer(1)]],
+                       device const float *w [[buffer(2)]],      // [64][cols]
+                       device float *logits [[buffer(3)]],      // [64]
+                       device const float *norm [[buffer(4)]],
+                       device float *x_out [[buffer(5)]],
+                       uint g [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float xr[1280];
+    threadgroup float red[32];
+    stage(xr, x, p.cols, tid, 256, norm, red);
+    if (g == 0) for (int c = tid; c < p.cols; c += 256) x_out[c] = xr[c];
+    device const float *wr = w + ulong(g) * p.cols;
+    float s = 0.0f;
+    for (int c = tid; c < p.cols; c += 256) s += xr[c] * wr[c];
+    s = tg_sum(s, red, tid, 256);
+    if (tid == 0) logits[g] = s;
+}
+
 kernel void lm_router(constant RouteArgs &p [[buffer(0)]],
                       device const float *x [[buffer(1)]],      // [tokens][cols]
                       device const float *w [[buffer(2)]],      // [64][cols]
                       device int *ids [[buffer(3)]],            // [tokens][top_k]
                       device float *wts [[buffer(4)]],
-                      device const float *norm [[buffer(5)]],   // decode: RMSNorm x first ...
-                      device float *x_out [[buffer(6)]],        // ... and keep the normalized row
                       uint t [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]],
                       ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float logits[64];
     threadgroup float xr[1280];
-    threadgroup float red[32];
-    stage(xr, x + ulong(t) * p.cols, p.cols, tid, 256, norm, red);
-    if (x_out) for (int c = tid; c < p.cols; c += 256) x_out[ulong(t) * p.cols + c] = xr[c];
+    stage(xr, x + ulong(t) * p.cols, p.cols, tid, 256);
     for (int e = sg; e < p.experts; e += 8) {
         device const float *wr = w + ulong(e) * p.cols;
         float s = 0.0f;
@@ -607,26 +645,7 @@ kernel void lm_router(constant RouteArgs &p [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg != 0) return;
-    float a = logits[lane], b = logits[lane + 32];
-    const float mx = simd_max(max(a, b));
-    a = precise::exp(a - mx);
-    b = precise::exp(b - mx);
-    const float sum = simd_sum(a + b);
-    a /= sum;
-    b /= sum;
-    for (int k = 0; k < p.top_k; ++k) {
-        // lower expert index wins a tie, like torch.topk on equal scores
-        float v = a; int idx = lane;
-        if (b > a) { v = b; idx = lane + 32; }
-        float best = simd_max(v);
-        int pick = simd_min(v == best ? idx : 1 << 30);
-        if (lane == 0) {
-            ids[ulong(t) * p.top_k + k] = pick;
-            wts[ulong(t) * p.top_k + k] = best;
-        }
-        if (pick == lane) a = -1.0f;
-        if (pick == lane + 32) b = -1.0f;
-    }
+    softmax_topk(logits[lane], logits[lane + 32], p.top_k, lane, ids + ulong(t) * p.top_k, wts + ulong(t) * p.top_k);
 }
 
 // Gather normalized rows into expert order: xs[i] = x[perm[i]].
@@ -662,7 +681,8 @@ kernel void moe_combine(device float *x [[buffer(0)]],
 // Language model: decode (one token, no host round trip between steps)
 // ---------------------------------------------------------------------------------------------
 
-// y[r] = dot(W[r], x) * scale[r] (+ residual[r]). Threadgroups of 256 threads, 8 rows each.
+// y[r] = dot(W[r], x) * scale[r] (+ residual[r]), with x RMS-normalized by `norm` when given.
+// Threadgroups of 256 threads, 8 rows each.
 template <typename WT>
 kernel void gemv(constant GemvArgs &p [[buffer(0)]],
                  device const WT *W [[buffer(1)]],
@@ -680,16 +700,17 @@ kernel void gemv(constant GemvArgs &p [[buffer(0)]],
     stage(xs, x, p.cols, tid, 256, norm, red);
     const int r = int(tg) * 8 + sg;
     if (r >= p.rows) return;
-    float v = row_dot<WT>(W + ulong(r) * p.cols, xs, p.cols, lane);
+    float v = row_dot<WT>(W + ulong(r) * p.cols, (threadgroup const float *)xs, p.cols, lane);
     if (scale) v *= scale[r];
     if (p.has_residual) v += residual[r];
     if (lane == 0) y[r] = v;
 }
-template [[host_name("gemv_q")]] kernel void gemv<int8_t>(constant GemvArgs &, device const int8_t *,
-    device const float *, device const float *, device float *, device const float *, device const float *, threadgroup float *, uint, uint, ushort, ushort);
-template [[host_name("gemv_h")]] kernel void gemv<half>(constant GemvArgs &, device const half *,
-    device const float *, device const float *, device float *, device const float *, device const float *, threadgroup float *, uint, uint, ushort, ushort);
-
+#define GEMV_INST(NAME, WT)                                                                           \
+    template [[host_name(NAME)]] kernel void gemv<WT>(constant GemvArgs &, device const WT *,        \
+        device const float *, device const float *, device float *, device const float *,             \
+        device const float *, threadgroup float *, uint, uint, ushort, ushort);
+GEMV_INST("gemv_q", int8_t)
+GEMV_INST("gemv_h", half)
 // A matrix in the pack as rows of `cols` values: INT8 with an F32 scale per row, F16, or INT4
 // (code + 8, two per byte, low nibble first) with an F16 scale per group of 32.
 template <typename WT>
@@ -769,15 +790,21 @@ kernel void moe_gate_up(constant MoeArgs &p [[buffer(0)]],
                         device const void *Ws [[buffer(3)]],
                         device const void *ss [[buffer(4)]],
                         device const float *x [[buffer(5)]],
-                        device const int *ids [[buffer(6)]],
+                        device const float *logits [[buffer(6)]],   // [64] from dec_router
                         device float *act [[buffer(7)]],
                         device float *act_shared [[buffer(8)]],
+                        device int *ids_out [[buffer(9)]],
+                        device float *wts_out [[buffer(10)]],
                         uint2 tg [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]],
                         ushort sg [[simdgroup_index_in_threadgroup]],
                         ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float xs[1280];
+    threadgroup int ids[8];
+    threadgroup float wts[8];
+    if (sg == 0) softmax_topk(logits[lane], logits[lane + 32], p.top_k, lane, ids, wts);
     stage(xs, x, p.cols, tid, 256);
+    if (tg.x == 0 && tg.y == 0 && tid < uint(p.top_k)) { ids_out[tid] = ids[tid]; wts_out[tid] = wts[tid]; }
     const int i = int(tg.x) * 8 + sg, s = int(tg.y);
     if (i >= p.inter) return;
     threadgroup const float *xt = xs;
@@ -796,7 +823,7 @@ kernel void moe_gate_up(constant MoeArgs &p [[buffer(0)]],
 #define MOE_GATE_UP_INST(NAME, RR, RS)                                                                 \
     template [[host_name(NAME)]] kernel void moe_gate_up<RR, RS>(constant MoeArgs &, device const void *, \
         device const void *, device const void *, device const void *, device const float *,               \
-        device const int *, device float *, device float *, uint2, uint, ushort, ushort);
+        device const float *, device float *, device float *, device int *, device float *, uint2, uint, ushort, ushort);
 MOE_GATE_UP_INST("moe_gate_up_q", Rows<int8_t>, Rows<int8_t>)
 MOE_GATE_UP_INST("moe_gate_up_h", Rows<half>, Rows<half>)
 MOE_GATE_UP_INST("moe_gate_up_q4", Q4Rows, Rows<int8_t>)
@@ -891,17 +918,26 @@ kernel void lm_attn_merge(constant DecodeArgs &p [[buffer(0)]],
                           device const float *part [[buffer(1)]],
                           device float *out [[buffer(2)]],
                           uint h [[threadgroup_position_in_grid]],
-                          uint d [[thread_position_in_threadgroup]]) {
+                          uint d [[thread_index_in_threadgroup]]) {
+    threadgroup float w[256];
+    threadgroup float red[32];
+    device const float *ph = part + ulong(h) * p.chunks * 130;
     float m = -INFINITY;
-    for (int c = 0; c < p.chunks; ++c) m = max(m, part[(ulong(h) * p.chunks + c) * 130 + 128]);
-    float l = 0.0f, acc = 0.0f;
-    for (int c = 0; c < p.chunks; ++c) {
-        device const float *o = part + (ulong(h) * p.chunks + c) * 130;
-        if (o[129] == 0.0f) continue;
-        const float w = precise::exp(o[128] - m);
-        l += o[129] * w;
-        acc += o[d] * w;
+    for (int c = d; c < p.chunks; c += 128) m = max(m, ph[c * 130 + 128]);
+    m = simd_max(m);
+    if ((d & 31) == 0) red[d >> 5] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = max(max(red[0], red[1]), max(red[2], red[3]));
+    float l = 0.0f;
+    for (int c = d; c < p.chunks; c += 128) {
+        const float lc = ph[c * 130 + 129];
+        const float wc = lc == 0.0f ? 0.0f : precise::exp(ph[c * 130 + 128] - m);
+        w[c] = wc;
+        l += lc * wc;
     }
+    l = tg_sum(l, red + 4, d, 128);
+    float acc = 0.0f;
+    for (int c = 0; c < p.chunks; ++c) acc += ph[c * 130 + d] * w[c];
     out[h * 128 + d] = acc / l;
 }
 
@@ -923,16 +959,51 @@ kernel void lm_pick(constant DecodeArgs &p [[buffer(0)]],
                     ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float bv[32];
     threadgroup int bi[32];
+    threadgroup float red[32];
     float best = -INFINITY;
     int idx = 0x7fffffff;
-    const bool sample = p.temperature > 0.0f;
-    for (int i = tid; i < vocab; i += 1024) {
-        float v = logits[i];
-        if (sample) v = v / p.temperature + gumbel(p.seed, uint(p.step), uint(i));
-        if (v > best) { best = v; idx = i; }
+    if (p.temperature > 0.0f) {
+        // Sampling draws from the top_k logits, like Transformers' default top_k. Each thread keeps
+        // its 8 largest (the top 50 of 129,280 never put 9 in one thread's 126), the cut is found
+        // by bisection between the largest logit and 64 below it, then Gumbel-max over the kept.
+        float tv[8];
+        int ti[8];
+        UNROLL for (int j = 0; j < 8; ++j) { tv[j] = -INFINITY; ti[j] = 0; }
+        for (int i = tid; i < vocab; i += 1024) {
+            float v = logits[i];
+            int k = i;
+            UNROLL for (int j = 0; j < 8; ++j) {
+                if (v > tv[j]) {
+                    const float tvj = tv[j]; const int tij = ti[j];
+                    tv[j] = v; ti[j] = k; v = tvj; k = tij;
+                }
+            }
+        }
+        float mx = simd_max(tv[0]);
+        if (lane == 0) bv[sg] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mx = simd_max(bv[lane]);
+        float lo = mx - 64.0f, hi = mx;
+        for (int it = 0; it < 20; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            float n = 0.0f;
+            UNROLL for (int j = 0; j < 8; ++j) n += tv[j] >= mid ? 1.0f : 0.0f;
+            if (tg_sum(n, red, tid, 1024) >= float(p.top_k)) lo = mid; else hi = mid;
+        }
+        UNROLL for (int j = 0; j < 8; ++j) {
+            if (tv[j] < lo) continue;
+            const float v = tv[j] / p.temperature + gumbel(p.seed, uint(p.step), uint(ti[j]));
+            if (v > best || (v == best && ti[j] < idx)) { best = v; idx = ti[j]; }
+        }
+    } else {
+        for (int i = tid; i < vocab; i += 1024) {
+            const float v = logits[i];
+            if (v > best) { best = v; idx = i; }
+        }
     }
     float m = simd_max(best);
     int mi = simd_min(best == m ? idx : 0x7fffffff);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0) { bv[sg] = m; bi[sg] = mi; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg != 0) return;
