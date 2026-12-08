@@ -376,16 +376,17 @@ static void encode_vision(Session &S, id<MTLBuffer> img, id<MTLBuffer> proj_out,
 
 struct LmState {
     int max_ctx = 0;
-    id<MTLBuffer> kc, vc, rope, tokens;
+    id<MTLBuffer> kc, vc, vs, rope, tokens;   // F16 k, int8 v rows of 128 and their scales
 };
 
 static void ensure_lm(Session &S, LmState &L, int max_ctx) {
     max_ctx = (max_ctx + 255) / 256 * 256;
     if (L.max_ctx >= max_ctx) return;
     L.max_ctx = max_ctx;
-    const size_t cache = size_t(12) * 10 * max_ctx * 128 * 2;
-    L.kc = S.buf("lm.kcache", cache);
-    L.vc = S.buf("lm.vcache", cache);
+    const size_t rows = size_t(12) * 10 * max_ctx;
+    L.kc = S.buf("lm.kcache", rows * 128 * 2);
+    L.vc = S.buf("lm.vcache", rows * 128);
+    L.vs = S.buf("lm.vscale", rows * 4);
     L.rope = S.buf("lm.rope", size_t(max_ctx) * 64 * 8);
     L.tokens = S.buf("lm.tokens", size_t(max_ctx + 2) * 4);
     // cos/sin of float32(pos) * float32(inv_freq), as LlamaRotaryEmbedding computes them
@@ -423,9 +424,9 @@ static void prefill(Session &S, LmState &L, id<MTLBuffer> proj, std::vector<int>
         S.gemm_w(xh, T, 3840, H, S.matrix(p + "qkv"), qkv, false, false);
         LmArgs la{T, 0, l, L.max_ctx, 1e-6f};
         S.run("lm_rope_kv", MTLSizeMake(1, 10, T), MTLSizeMake(64, 1, 1),
-              {V(la), B(qkv), B(L.rope), B(L.kc), B(L.vc), B(q)});
+              {V(la), B(qkv), B(L.rope), B(L.kc), B(L.vc), B(q), B(L.vs)});
         S.run("lm_attn_prefill", MTLSizeMake(T, 10, 1), MTLSizeMake(32, 1, 1),
-              {V(la), B(q), B(L.kc), B(L.vc), B(ao)});
+              {V(la), B(q), B(L.kc), B(L.vc), B(L.vs), B(ao)});
         S.gemm_w(ao, T, H, H, S.matrix(p + "o"), h, false, true);
         S.rmsnorm(h, 0, T, p + "ln2", xh, xf);
         if (l == 0) {
@@ -537,6 +538,7 @@ static void encode_step(Session &S, LmState &L, int step, int pos, float tempera
     // over the whole GPU.
     const int chunks = std::max(1, std::min(256, (keys + 31) / 32));
     id<MTLBuffer> part = S.buf("d.part", size_t(10) * 256 * 130 * 4);
+    id<MTLBuffer> kvcur = S.buf("d.kvcur", 2560 * 4);
     DecodeArgs da{pos, step, 0, L.max_ctx, chunks, temperature, seed, S.top_k};
     auto at = [&](size_t off) { return B(S.pack.buf, off); };
 
@@ -549,10 +551,11 @@ static void encode_step(Session &S, LmState &L, int step, int pos, float tempera
         const Weight wqkv = S.matrix(p + "qkv");
         LmArgs la{1, pos, l, L.max_ctx, 1e-6f};
         S.run(std::string("dec_qkv_") + wqkv.suffix(), MTLSizeMake(240, 1, 1), MTLSizeMake(256, 1, 1),
-              {V(la), at(wqkv.w), S.scales(wqkv), B(x), S.W(p + "ln1"), B(L.rope), B(L.kc), B(L.vc), B(q)});
+              {V(la), at(wqkv.w), S.scales(wqkv), B(x), S.W(p + "ln1"), B(L.rope), B(kvcur), B(q)});
         S.run("lm_attn_decode", MTLSizeMake(chunks, 10, 1), MTLSizeMake(32, 1, 1),
-              {V(da), B(q), B(L.kc), B(L.vc), B(part)});
-        S.run("lm_attn_merge", MTLSizeMake(10, 1, 1), MTLSizeMake(128, 1, 1), {V(da), B(part), B(ao)});
+              {V(da), B(q), B(L.kc), B(L.vc), B(L.vs), B(kvcur), B(part)});
+        S.run("lm_attn_merge", MTLSizeMake(10, 1, 1), MTLSizeMake(128, 1, 1),
+              {V(da), B(part), B(ao), B(kvcur), B(L.kc), B(L.vc), B(L.vs)});
         const Weight wo = S.matrix(p + "o");
         GemvArgs g{H, H, 1};
         S.run(std::string("gemv_") + wo.suffix(), MTLSizeMake(H / 8, 1, 1), MTLSizeMake(256, 1, 1),

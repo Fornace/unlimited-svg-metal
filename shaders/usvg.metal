@@ -605,17 +605,27 @@ template [[host_name("lm_prompt_embed_h")]] kernel void lm_prompt_embed<half>(
     device const float *, device const float *, device const float *, device const half *,
     device const float *, device const int *, device float *, constant int &, uint2);
 
+// The cache holds k in F16 and v as int8 rows of 128 with one scale per (layer, head, position):
+// q = rint(x * 127 / max|x|), x ~ q * max|x| / 127. Keys stay F16: they carry outlier channels, and
+// int8 keys moved the charts' next-token distributions ten times farther from F16 weights than q8.
+static inline char kv_q8(float x, float inv) { return char(clamp(rint(x * inv), -127.0f, 127.0f)); }
+static inline float kv_inv(float amax) { return amax > 0.0f ? 127.0f / amax : 0.0f; }
+
 // RoPE on q and k, k and v into the cache. qkv: [tokens][3840] float. q_out: [tokens][1280] float.
-// rope: [positions][64] float2 (cos, sin). Grid: (64, 10, tokens).
+// rope: [positions][64] float2 (cos, sin). Grid: (1, 10, tokens) threadgroups of 64, one per (head, token).
 kernel void lm_rope_kv(constant LmArgs &p [[buffer(0)]],
                        device const float *qkv [[buffer(1)]],
                        device const float2 *rope [[buffer(2)]],
                        device half *kcache [[buffer(3)]],
-                       device half *vcache [[buffer(4)]],
+                       device char *vcache [[buffer(4)]],
                        device float *q_out [[buffer(5)]],
-                       uint3 gid [[thread_position_in_grid]]) {
+                       device float *vscale [[buffer(6)]],
+                       uint3 gid [[thread_position_in_grid]],
+                       ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[4];
     const int i = int(gid.x), h = int(gid.y), t = int(gid.z);
-    if (i >= 64 || h >= 10 || t >= p.tokens) return;
+    if (t >= p.tokens) return;
     const int pos = p.pos0 + t;
     const float2 cs = rope[ulong(pos) * 64 + i];
     device const float *row = qkv + ulong(t) * 3840;
@@ -623,14 +633,23 @@ kernel void lm_rope_kv(constant LmArgs &p [[buffer(0)]],
     const float k1 = row[1280 + h * 128 + i], k2 = row[1280 + h * 128 + 64 + i];
     q_out[ulong(t) * 1280 + h * 128 + i] = q1 * cs.x - q2 * cs.y;
     q_out[ulong(t) * 1280 + h * 128 + 64 + i] = q2 * cs.x + q1 * cs.y;
-    const ulong base = ((ulong(p.layer) * 10 + h) * p.max_ctx + pos) * 128;
-    kcache[base + i] = half(k1 * cs.x - k2 * cs.y);
-    kcache[base + 64 + i] = half(k2 * cs.x + k1 * cs.y);
-    vcache[base + i] = half(row[2560 + h * 128 + i]);
-    vcache[base + 64 + i] = half(row[2560 + h * 128 + 64 + i]);
+    const float kl = k1 * cs.x - k2 * cs.y, kh = k2 * cs.x + k1 * cs.y;
+    const float vl = row[2560 + h * 128 + i], vh = row[2560 + h * 128 + 64 + i];
+    const float vm = simd_max(max(abs(vl), abs(vh)));
+    if (lane == 0) red[sg] = vm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float va = max(red[0], red[1]);
+    const ulong r = (ulong(p.layer) * 10 + h) * p.max_ctx + pos, base = r * 128;
+    const float vi = kv_inv(va);
+    kcache[base + i] = half(kl);
+    kcache[base + 64 + i] = half(kh);
+    vcache[base + i] = kv_q8(vl, vi);
+    vcache[base + 64 + i] = kv_q8(vh, vi);
+    if (i == 0) vscale[r] = va / 127.0f;
 }
 
-// Decode: RMSNorm, the fused q|k|v projection, RoPE, and k, v into the cache at p.pos0. Each
+// Decode: RMSNorm, the fused q|k|v projection, RoPE; k and v of p.pos0 go to kvcur ([k | v] float)
+// for attention to read and the merge to quantize into the cache. Each
 // simdgroup takes one rotation pair (rows i and i + 64 of a head) of q, k or v.
 // Grid: 240 threadgroups of 256.
 template <typename WT>
@@ -640,9 +659,8 @@ kernel void dec_qkv(constant LmArgs &p [[buffer(0)]],
                     device const float *x [[buffer(3)]],
                     device const float *norm [[buffer(4)]],
                     device const float2 *rope [[buffer(5)]],
-                    device half *kcache [[buffer(6)]],
-                    device half *vcache [[buffer(7)]],
-                    device float *q [[buffer(8)]],             // [1280]
+                    device float *kvcur [[buffer(6)]],         // [2][1280]
+                    device float *q [[buffer(7)]],             // [1280]
                     uint tg [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]],
                     ushort sg [[simdgroup_index_in_threadgroup]],
@@ -659,10 +677,9 @@ kernel void dec_qkv(constant LmArgs &p [[buffer(0)]],
     float b = row_dot<WT>(W + ulong(r2) * 1280, xt, 1280, lane);
     if (scale) { a *= scale[r1]; b *= scale[r2]; }
     if (lane != 0) return;
-    const ulong base = ((ulong(p.layer) * 10 + h) * p.max_ctx + p.pos0) * 128;
     if (part == 2) {
-        vcache[base + i] = half(a);
-        vcache[base + 64 + i] = half(b);
+        kvcur[1280 + h * 128 + i] = a;
+        kvcur[1280 + h * 128 + 64 + i] = b;
         return;
     }
     const float2 cs = rope[ulong(p.pos0) * 64 + i];
@@ -671,31 +688,38 @@ kernel void dec_qkv(constant LmArgs &p [[buffer(0)]],
         q[h * 128 + i] = lo;
         q[h * 128 + 64 + i] = hi;
     } else {
-        kcache[base + i] = half(lo);
-        kcache[base + 64 + i] = half(hi);
+        kvcur[h * 128 + i] = lo;
+        kvcur[h * 128 + 64 + i] = hi;
     }
 }
 template [[host_name("dec_qkv_q")]] kernel void dec_qkv<int8_t>(constant LmArgs &, device const int8_t *,
-    device const float *, device const float *, device const float *, device const float2 *, device half *,
-    device half *, device float *, uint, uint, ushort, ushort);
+    device const float *, device const float *, device const float *, device const float2 *, device float *,
+    device float *, uint, uint, ushort, ushort);
 template [[host_name("dec_qkv_h")]] kernel void dec_qkv<half>(constant LmArgs &, device const half *,
-    device const float *, device const float *, device const float *, device const float2 *, device half *,
-    device half *, device float *, uint, uint, ushort, ushort);
+    device const float *, device const float *, device const float *, device const float2 *, device float *,
+    device float *, uint, uint, ushort, ushort);
 
 // Causal attention over the cache for keys [k0, k1), one simdgroup per (query, head): lanes take
 // 32 keys at a time for the scores, then 4 dims each for the values. Returns the unnormalized
 // accumulator, running max and sum so the decode split can merge chunks.
 struct AttnPartial { float4 acc; float m, l; };
 
-static inline AttnPartial attend(device const float *q, device const half *kc,
-                                 device const half *vc, int k0, int k1, ushort lane) {
+struct KvRows { device const half *k; device const char *v; device const float *vs; };
+
+static inline AttnPartial attend(device const float *q, KvRows kv, int k0, int k1, int cur,
+                                 device const float *kcur, device const float *vcur, ushort lane) {
     AttnPartial r = {float4(0.0f), -INFINITY, 0.0f};
     const float scale = 0.088388347648318441f;  // 128^-0.5
     for (int j0 = k0; j0 < k1; j0 += 32) {
         const int j = j0 + lane;
-        float s = -INFINITY;
-        if (j < k1) {
-            device const half4 *kp = (device const half4 *)(kc + ulong(j) * 128);
+        float s = -INFINITY, vs = 1.0f;
+        if (j == cur) {
+            float acc = 0.0f;
+            UNROLL for (int d = 0; d < 32; ++d)
+                acc += dot(*(device const float4 *)(q + 4 * d), *(device const float4 *)(kcur + 4 * d));
+            s = acc * scale;
+        } else if (j < k1) {
+            device const half4 *kp = (device const half4 *)(kv.k + ulong(j) * 128);
             float acc = 0.0f;
             UNROLL for (int d = 0; d < 32; ++d) {
                 const float4 k4 = float4(kp[d]);
@@ -703,6 +727,7 @@ static inline AttnPartial attend(device const float *q, device const half *kc,
                 acc += dot(qd, k4);
             }
             s = acc * scale;
+            vs = kv.vs[j];
         }
         const float bm = simd_max(s);
         const float mn = max(r.m, bm);
@@ -711,10 +736,22 @@ static inline AttnPartial attend(device const float *q, device const half *kc,
         r.l = r.l * corr + simd_sum(pj);
         r.acc *= corr;
         const int nb = min(32, k1 - j0);
-        for (int t = 0; t < nb; ++t) {
-            const float pt = simd_shuffle(pj, ushort(t));
-            const float4 v4 = float4(*(device const half4 *)(vc + ulong(j0 + t) * 128 + lane * 4));
-            r.acc += pt * v4;
+        const float wj = pj * vs;
+        if (nb == 32 && (cur < j0 || cur >= j0 + 32)) {
+            // a full block from the cache: eight rows of v in flight, added in key order
+            device const char *vb = kv.v + ulong(j0) * 128 + lane * 4;
+            UNROLL for (int t0 = 0; t0 < 32; t0 += 8) {
+                char4 vv[8];
+                UNROLL for (int t = 0; t < 8; ++t) vv[t] = *(device const char4 *)(vb + (t0 + t) * 128);
+                UNROLL for (int t = 0; t < 8; ++t) r.acc += simd_shuffle(wj, ushort(t0 + t)) * float4(vv[t]);
+            }
+        } else {
+            for (int t = 0; t < nb; ++t) {
+                const float wt = simd_shuffle(wj, ushort(t));
+                const float4 v4 = j0 + t == cur ? *(device const float4 *)(vcur + lane * 4)
+                                                : float4(*(device const char4 *)(kv.v + ulong(j0 + t) * 128 + lane * 4));
+                r.acc += wt * v4;
+            }
         }
         r.m = mn;
     }
@@ -725,16 +762,18 @@ static inline AttnPartial attend(device const float *q, device const half *kc,
 kernel void lm_attn_prefill(constant LmArgs &p [[buffer(0)]],
                             device const float *q [[buffer(1)]],
                             device const half *kcache [[buffer(2)]],
-                            device const half *vcache [[buffer(3)]],
-                            device half *out [[buffer(4)]],
+                            device const char *vcache [[buffer(3)]],
+                            device const float *vscale [[buffer(4)]],
+                            device half *out [[buffer(5)]],
                             uint2 tg [[threadgroup_position_in_grid]],
                             ushort lane [[thread_index_in_simdgroup]]) {
     const int t = int(tg.x), h = int(tg.y);
     if (t >= p.tokens) return;
     const int pos = p.pos0 + t;
     device const float *qp = q + ulong(t) * 1280 + h * 128;
-    const ulong base = (ulong(p.layer) * 10 + h) * p.max_ctx * 128;
-    const AttnPartial r = attend(qp, kcache + base, vcache + base, 0, pos + 1, lane);
+    const ulong rows = (ulong(p.layer) * 10 + h) * p.max_ctx;
+    const KvRows kv = {kcache + rows * 128, vcache + rows * 128, vscale + rows};
+    const AttnPartial r = attend(qp, kv, 0, pos + 1, -1, nullptr, nullptr, lane);
     *(device half4 *)(out + ulong(t) * 1280 + h * 128 + lane * 4) = half4(r.acc / r.l);
 }
 
@@ -1067,30 +1106,50 @@ template [[host_name("lm_embed_token_h")]] kernel void lm_embed_token<half>(cons
 kernel void lm_attn_decode(constant DecodeArgs &p [[buffer(0)]],
                            device const float *q [[buffer(1)]],      // [1280]
                            device const half *kcache [[buffer(2)]],
-                           device const half *vcache [[buffer(3)]],
-                           device float *part [[buffer(4)]],         // [10][chunks][130]
+                           device const char *vcache [[buffer(3)]],
+                           device const float *vscale [[buffer(4)]],
+                           device const float *kvcur [[buffer(5)]],  // [k | v] of p.pos
+                           device float *part [[buffer(6)]],         // [10][chunks][130]
                            uint2 tg [[threadgroup_position_in_grid]],
                            ushort lane [[thread_index_in_simdgroup]]) {
     const int c = int(tg.x), h = int(tg.y);
     const int keys = p.pos + 1;
     const int len = (keys + p.chunks - 1) / p.chunks;
     const int k0 = c * len, k1 = min(keys, k0 + len);
-    const ulong base = (ulong(p.layer) * 10 + h) * p.max_ctx * 128;
+    const ulong rows = (ulong(p.layer) * 10 + h) * p.max_ctx;
+    const KvRows kv = {kcache + rows * 128, vcache + rows * 128, vscale + rows};
     AttnPartial r = {float4(0.0f), -INFINITY, 0.0f};
-    if (k0 < k1) r = attend(q + h * 128, kcache + base, vcache + base, k0, k1, lane);
+    if (k0 < k1) r = attend(q + h * 128, kv, k0, k1, p.pos, kvcur + h * 128, kvcur + 1280 + h * 128, lane);
     device float *o = part + (ulong(h) * p.chunks + c) * 130;
     *(device float4 *)(o + lane * 4) = r.acc;
     if (lane == 0) { o[128] = r.m; o[129] = r.l; }
 }
 
-// Merge the chunks of each head into out[1280]. Grid: 10 threadgroups of 128.
+// Merge the chunks of each head into out[1280], and quantize k, v of p.pos into the cache.
+// Grid: 10 threadgroups of 128.
 kernel void lm_attn_merge(constant DecodeArgs &p [[buffer(0)]],
                           device const float *part [[buffer(1)]],
                           device float *out [[buffer(2)]],
+                          device const float *kvcur [[buffer(3)]],
+                          device half *kcache [[buffer(4)]],
+                          device char *vcache [[buffer(5)]],
+                          device float *vscale [[buffer(6)]],
                           uint h [[threadgroup_position_in_grid]],
                           uint d [[thread_index_in_threadgroup]]) {
     threadgroup float w[256];
     threadgroup float red[32];
+    threadgroup float qred[4];
+    {
+        const float vx = kvcur[1280 + h * 128 + d];
+        const float vm = simd_max(abs(vx));
+        if ((d & 31) == 0) qred[d >> 5] = vm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float va = max(max(qred[0], qred[1]), max(qred[2], qred[3]));
+        const ulong r = (ulong(p.layer) * 10 + h) * p.max_ctx + p.pos;
+        kcache[r * 128 + d] = half(kvcur[h * 128 + d]);
+        vcache[r * 128 + d] = kv_q8(vx, kv_inv(va));
+        if (d == 0) vscale[r] = va / 127.0f;
+    }
     device const float *ph = part + ulong(h) * p.chunks * 130;
     float m = -INFINITY;
     for (int c = d; c < p.chunks; c += 128) m = max(m, ph[c * 130 + 128]);
