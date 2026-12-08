@@ -1,0 +1,7 @@
+// Clang module for hosts that link libusvg.a (Swift: `import CUsvg`).
+// Build with -I <this directory> -L <the directory holding libusvg.a>.
+module CUsvg {
+  header "usvg.h"
+  link "usvg"
+  export *
+}
