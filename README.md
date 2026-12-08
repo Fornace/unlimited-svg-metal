@@ -30,20 +30,25 @@ complete tag, open elements closed, framed), which is how a host draws the SVG w
   2048 on gray 127 (`src/image_prep.h`). Transparent pixels are composited over white.
 - Vision runs in F16 GEMMs on the tensor units (MPP `matmul2d`) with an F32 residual stream, exact
   GELU, windowed and global SAM attention with decomposed relative positions, CLIP-L with quick GELU.
-  SAM's four global layers and CLIP attend on the tensor units too (`attn_flash64`): 16 queries of
-  one head per threadgroup, Q.K and P.V as `matmul2d`, an F32 online softmax with P rounded to F16.
+  Every attention runs on the tensor units: `attn_flash64` for SAM's four global layers and CLIP,
+  `attn_window64` for the 14 x 14 windows after `sam_window_part` regroups them; 16 queries of one
+  head per threadgroup, Q.K and P.V as `matmul2d`, an F32 online softmax with P rounded to F16. Where
+  the cooperative tensor layouts allow (M5) each row's running max, scale and sum stay in registers
+  and P passes straight from the score tile into P.V. GEMM tiles are 32 x 128.
 - Prefill runs the 1,060-token prompt as GEMMs; routed experts run as one grouped GEMM per expert
-  matrix over every (expert, 64-row block).
+  matrix over every (expert, 32-row block).
 - Decode never waits on the host: each step reads its input token from a GPU buffer and writes the
   next one, steps are encoded 16 to a command buffer with two in flight (ordered by one `MTLEvent`),
   and the host only reads the finished tokens. A step is 86 dispatches: per layer the RMSNorm, q|k|v
   projection, RoPE and cache write are one kernel, then split-K attention (one 32-key block per
   simdgroup up to 8,192 keys) and its merge, the output projection, the router with its RMSNorm (one
   threadgroup per expert), routed plus shared gate/up in one kernel that also picks the top 6
-  experts, and down with the weighted sum. The cache keeps keys in F16 and values in int8 with one
-  scale per (layer, head, position): int8 keys, with one scale per row or per 32 dimensions, moved
-  the charts' next-token distributions ten times farther from the F16 weights than `q8` does, while
-  int8 values leave them as close as the F16 cache.
+  experts, and down with the weighted sum. The cache keeps the prompt's keys in F16; generated keys
+  are turned by a 128-point Hadamard rotation and stored in int8, and values are int8, each int8 row
+  with one scale per (layer, head, position). Attention turns the query the same way for those keys.
+  Teacher-forced on three drawings, this cache leaves the next-token distributions as close to the
+  F16 weights as the F16 cache did (mean KL 1.3e-3 to 2.0e-3 at temperature 1); int8 keys on the
+  prompt too, even rotated, moved the flowchart's worst step from 0.06 to 1.35.
 - Decoding follows the card: greedy on flat graphics, temperature 0.5 with top-k 50 on photos and
   other continuous-tone pictures, where greedy decoding can repeat one shape until the budget runs
   out. A picture is flat when at least 90% of it, averaged to about 256 px, falls in its 8 most
@@ -74,12 +79,12 @@ the M5 Max (`~/works/artifacts/unlimited-svg/eval-20261208/`):
 
 `q8` draws like `f16`; `q4e` wrote malformed markup on the line chart and moves prefill logits to
 cosine 0.83 against FP32. Those runs predate the decode work below. At the card's settings `q8`
-finishes all 8; a fresh `unlimited-svg trace` takes 0.84 to 1.39 s on the charts, with vision 0.28 s
-and prefill 0.09 s on every picture (0.22 s and 0.05 s in a warm session). Decode runs 533 to 574
-tokens/s on the charts and 431 to 496 tokens/s on the photos, whose sampled drawings run 2,700 to
-22,000 tokens across seeds. Decode is memory bound: a step reads 577 MB of `q8` weights and 46,560
-bytes of cache per position, 1.24 ms at 1,500 positions and 2.18 ms at 12,000 at the measured
-520 GB/s, and takes 1.74 and 2.70 ms.
+finishes all 8; a fresh `unlimited-svg trace` takes 0.78 to 1.27 s on the charts, with vision 0.25 s
+and prefill 0.05 s on every picture (0.19 s and 0.04 s in a warm session). Decode runs 527 to 573
+tokens/s on the charts and 450 to 514 tokens/s on the photos, whose sampled drawings run 2,700 to
+22,000 tokens across seeds. Decode is memory bound: a step reads 577 MB of `q8` weights, 46,560
+bytes of cache per prompt position and 31,680 per generated one, 1.23 ms at 1,500 positions and
+1.87 ms at 12,000 at the measured 520 GB/s, and takes 1.77 and 2.47 ms.
 
 ## Parity and scoring
 

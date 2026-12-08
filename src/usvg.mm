@@ -239,7 +239,7 @@ struct Session {
               int act = USVG_ACT_NONE) {
         GemmArgs g{m, n, k, k, n, bias.buf != nil ? 1 : 0, w_q ? 1 : 0, residual ? 1 : 0, act};
         std::string name = std::string("gemm_h_") + (w_q ? "q_" : "h_") + (d_half ? "h" : "f");
-        run(name, MTLSizeMake((n + 127) / 128, (m + 63) / 64, 1), MTLSizeMake(128, 1, 1),
+        run(name, MTLSizeMake((n + 127) / 128, (m + 31) / 32, 1), MTLSizeMake(128, 1, 1),
             {V(g), B(A, a_off), B(wb, w_off), bias, w_q ? B(pack.buf, s_off) : NIL,
              residual ? B(D, d_off) : NIL, B(D, d_off)});
     }
@@ -315,9 +315,12 @@ static void encode_vision(Session &S, id<MTLBuffer> img, id<MTLBuffer> proj_out,
             S.run("attn_flash64", MTLSizeMake(N / 16, 12, 1), MTLSizeMake(128, 1, 1),
                   {V(a), B(qkv), B(relh), B(relw), B(att)});
         } else {
-            SamAttnArgs a{128, 12, 14, 10, 0.125f};
-            S.run("sam_window_attn", MTLSizeMake(100, 12, 1), MTLSizeMake(224, 1, 1),
-                  {V(a), B(qkv), S.W(p + "qkv.b"), S.W(p + "relh"), S.W(p + "relw"), B(att)});
+            id<MTLBuffer> wqkv = S.buf("v.wqkv", size_t(100) * 196 * 3 * C * 2);
+            S.run("sam_window_part", MTLSizeMake(3 * C / 256, 196, 100), MTLSizeMake(256, 1, 1),
+                  {B(qkv), S.W(p + "qkv.b"), B(wqkv)});
+            AttnArgs a{196, 12, 3 * C, 0.125f, 1, 14};
+            S.run("attn_window64", MTLSizeMake(100 * 13, 12, 1), MTLSizeMake(128, 1, 1),
+                  {V(a), B(wqkv), S.W(p + "relh"), S.W(p + "relw"), B(att)});
         }
         S.vgemm(att, N, C, C, p + "proj.w", (p + "proj.b").c_str(), x, false, true);
         S.layernorm(x, N, C, p + "norm2", 1e-6f, xn, nil);
@@ -376,7 +379,8 @@ static void encode_vision(Session &S, id<MTLBuffer> img, id<MTLBuffer> proj_out,
 
 struct LmState {
     int max_ctx = 0;
-    id<MTLBuffer> kc, vc, vs, rope, tokens;   // F16 k, int8 v rows of 128 and their scales
+    id<MTLBuffer> kp;                             // the prompt's keys, F16 rows of 128
+    id<MTLBuffer> kc, ks, vc, vs, rope, tokens;   // generated keys (Hadamard-turned) and all values, int8 rows of 128, their scales
 };
 
 static void ensure_lm(Session &S, LmState &L, int max_ctx) {
@@ -384,7 +388,9 @@ static void ensure_lm(Session &S, LmState &L, int max_ctx) {
     if (L.max_ctx >= max_ctx) return;
     L.max_ctx = max_ctx;
     const size_t rows = size_t(12) * 10 * max_ctx;
-    L.kc = S.buf("lm.kcache", rows * 128 * 2);
+    L.kp = S.buf("lm.kprompt", size_t(12) * 10 * S.prompt_tokens() * 128 * 2);
+    L.kc = S.buf("lm.kcache", rows * 128);
+    L.ks = S.buf("lm.kscale", rows * 4);
     L.vc = S.buf("lm.vcache", rows * 128);
     L.vs = S.buf("lm.vscale", rows * 4);
     L.rope = S.buf("lm.rope", size_t(max_ctx) * 64 * 8);
@@ -424,9 +430,9 @@ static void prefill(Session &S, LmState &L, id<MTLBuffer> proj, std::vector<int>
         S.gemm_w(xh, T, 3840, H, S.matrix(p + "qkv"), qkv, false, false);
         LmArgs la{T, 0, l, L.max_ctx, 1e-6f};
         S.run("lm_rope_kv", MTLSizeMake(1, 10, T), MTLSizeMake(64, 1, 1),
-              {V(la), B(qkv), B(L.rope), B(L.kc), B(L.vc), B(q), B(L.vs)});
+              {V(la), B(qkv), B(L.rope), B(L.kp), B(L.vc), B(q), B(L.vs)});
         S.run("lm_attn_prefill", MTLSizeMake(T, 10, 1), MTLSizeMake(32, 1, 1),
-              {V(la), B(q), B(L.kc), B(L.vc), B(L.vs), B(ao)});
+              {V(la), B(q), B(L.kp), B(L.vc), B(L.vs), B(ao)});
         S.gemm_w(ao, T, H, H, S.matrix(p + "o"), h, false, true);
         S.rmsnorm(h, 0, T, p + "ln2", xh, xf);
         if (l == 0) {
@@ -470,12 +476,12 @@ static void prefill(Session &S, LmState &L, id<MTLBuffer> proj, std::vector<int>
         S.run("gather_rows", MTLSizeMake(H / 256, T * K, 1), MTLSizeMake(256, 1, 1),
               {B(xh), B(perm), B(xs), V(rows_shape)});
         const Weight egu = S.matrix(p + "experts.gate_up"), edn = S.matrix(p + "experts.down");
-        // one dispatch per expert matrix over every (expert, 64-row block)
-        id<MTLBuffer> tiles = S.buf(("lm.tiles" + std::to_string(l)).c_str(), size_t(T * K / 64 + E) * 16);
+        // one dispatch per expert matrix over every (expert, 32-row block)
+        id<MTLBuffer> tiles = S.buf(("lm.tiles" + std::to_string(l)).c_str(), size_t(T * K / 32 + E) * 16);
         int *tl = (int *)tiles.contents, nt = 0;
         for (int e = 0; e < E; ++e)
-            for (int m0 = 0; m0 < count[e]; m0 += 64) {
-                tl[nt * 4] = e; tl[nt * 4 + 1] = start[e] + m0; tl[nt * 4 + 2] = std::min(64, count[e] - m0); tl[nt * 4 + 3] = 0;
+            for (int m0 = 0; m0 < count[e]; m0 += 32) {
+                tl[nt * 4] = e; tl[nt * 4 + 1] = start[e] + m0; tl[nt * 4 + 2] = std::min(32, count[e] - m0); tl[nt * 4 + 3] = 0;
                 ++nt;
             }
         auto grouped = [&](id<MTLBuffer> A, int n, int k, const Weight &w, id<MTLBuffer> D) {
@@ -508,7 +514,7 @@ static void prefill(Session &S, LmState &L, id<MTLBuffer> proj, std::vector<int>
     S.run(std::string("gemv_") + head.suffix(), MTLSizeMake(129280 / 8, 1, 1), MTLSizeMake(256, 1, 1),
           {V(ga), B(S.pack.buf, head.w), S.scales(head), B(h, size_t(T - 1) * H * 4), B(logits), NIL, S.W("lm.norm")},
           H * 4);
-    DecodeArgs da{T, -1, 0, L.max_ctx, 1, temperature, seed, S.top_k};
+    DecodeArgs da{T, -1, 0, L.max_ctx, 1, temperature, seed, S.top_k, S.prompt_tokens()};
     const int vocab = 129280;
     S.run("lm_pick", MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1), {V(da), B(logits), V(vocab), B(L.tokens)});
     S.finish();
@@ -539,7 +545,7 @@ static void encode_step(Session &S, LmState &L, int step, int pos, float tempera
     const int chunks = std::max(1, std::min(256, (keys + 31) / 32));
     id<MTLBuffer> part = S.buf("d.part", size_t(10) * 256 * 130 * 4);
     id<MTLBuffer> kvcur = S.buf("d.kvcur", 2560 * 4);
-    DecodeArgs da{pos, step, 0, L.max_ctx, chunks, temperature, seed, S.top_k};
+    DecodeArgs da{pos, step, 0, L.max_ctx, chunks, temperature, seed, S.top_k, S.prompt_tokens()};
     auto at = [&](size_t off) { return B(S.pack.buf, off); };
 
     const Weight emb = S.matrix("lm.embed");
@@ -553,9 +559,9 @@ static void encode_step(Session &S, LmState &L, int step, int pos, float tempera
         S.run(std::string("dec_qkv_") + wqkv.suffix(), MTLSizeMake(240, 1, 1), MTLSizeMake(256, 1, 1),
               {V(la), at(wqkv.w), S.scales(wqkv), B(x), S.W(p + "ln1"), B(L.rope), B(kvcur), B(q)});
         S.run("lm_attn_decode", MTLSizeMake(chunks, 10, 1), MTLSizeMake(32, 1, 1),
-              {V(da), B(q), B(L.kc), B(L.vc), B(L.vs), B(kvcur), B(part)});
+              {V(da), B(q), B(L.kc), B(L.vc), B(L.vs), B(kvcur), B(part), B(L.ks), B(L.kp)});
         S.run("lm_attn_merge", MTLSizeMake(10, 1, 1), MTLSizeMake(128, 1, 1),
-              {V(da), B(part), B(ao), B(kvcur), B(L.kc), B(L.vc), B(L.vs)});
+              {V(da), B(part), B(ao), B(kvcur), B(L.kc), B(L.vc), B(L.vs), B(L.ks)});
         const Weight wo = S.matrix(p + "o");
         GemvArgs g{H, H, 1};
         S.run(std::string("gemv_") + wo.suffix(), MTLSizeMake(H / 8, 1, 1), MTLSizeMake(256, 1, 1),
@@ -739,7 +745,11 @@ extern "C" int usvg_trace_rgba8(usvg_session *s, const uint8_t *rgba, int width,
             id<MTLBuffer> clip_d = dump ? S.buf("dump.clip", size_t(1025) * 1024 * 4) : nil;
             S.begin();
             encode_vision(S, img, proj, sam_d, clip_d);
-            S.finish();
+            id<MTLCommandBuffer> vision = S.submit();
+            // the cache and its RoPE table are set up while the GPU encodes the picture
+            ensure_lm(S, s->L, prompt + budget + 1);
+            [vision waitUntilCompleted];
+            if (vision.error) fail(std::string("GPU: ") + vision.error.localizedDescription.UTF8String);
             st.vision_ms = ms_since(t0);
             if (dump) {
                 write_dump(s->dump_dir, "sam.f32", sam_d.contents, size_t(1024) * 1024 * 4);
@@ -754,7 +764,6 @@ extern "C" int usvg_trace_rgba8(usvg_session *s, const uint8_t *rgba, int width,
                 for (int c = 0; c <= S.grid; ++c) ids.push_back(S.image_token);
             ids.push_back(S.image_token);
             ids.insert(ids.end(), S.after.begin(), S.after.end());
-            ensure_lm(S, s->L, prompt + budget + 1);
             std::vector<float> logits;
             prefill(S, s->L, proj, ids, temperature, seed, dump ? &logits : nullptr);
             st.prefill_ms = ms_since(t0);

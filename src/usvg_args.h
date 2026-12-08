@@ -29,15 +29,7 @@ struct Im2colArgs {
     int h, w, c, oh, ow, stride;
 };
 
-struct SamAttnArgs {
-    int grid;      // 128
-    int heads;     // 12
-    int window;    // 14 (window kernel)
-    int windows;   // windows per side (10)
-    float scale;
-};
-
-struct AttnArgs {      // dense attention, one query per thread, head dim 64
+struct AttnArgs {      // dense attention on the tensor units, head dim 64
     int tokens, heads, ld;   // ld: halves per token row of the qkv buffer
     float scale;
     int rel;           // SAM global: add relh[KY] + relw[KX] (grid = 128)
@@ -66,6 +58,7 @@ struct DecodeArgs {
     float temperature;
     USVG_U32 seed;
     int top_k;         // sampling draws from the top_k logits
+    int prompt;        // positions below this hold the picture's F16 keys
 };
 
 struct RouteArgs {

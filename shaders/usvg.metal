@@ -81,7 +81,8 @@ static inline void stage(threadgroup float *dst, device const float *src, int co
 // ---------------------------------------------------------------------------------------------
 
 template <typename AT, typename WT, typename DT>
-kernel void gemm(constant GemmArgs &p [[buffer(0)]],
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void gemm(constant GemmArgs &p [[buffer(0)]],
                  device AT *A [[buffer(1)]],
                  device WT *W [[buffer(2)]],
                  device const float *bias [[buffer(3)]],
@@ -89,7 +90,7 @@ kernel void gemm(constant GemmArgs &p [[buffer(0)]],
                  device const float *residual [[buffer(5)]],
                  device DT *D [[buffer(6)]],
                  uint2 tile [[threadgroup_position_in_grid]]) {
-    constexpr int TM = 64, TN = 128;
+    constexpr int TM = 32, TN = 128;
     auto a = tensor<device AT, dextents<int32_t, 2>, tensor_inline>(
         A, dextents<int32_t, 2>(p.k, p.m), array<int32_t, 2>({1, p.lda}));
     auto w = tensor<device WT, dextents<int32_t, 2>, tensor_inline>(
@@ -129,18 +130,19 @@ GEMM_INST("gemm_h_h_h", half, half, half)
 GEMM_INST("gemm_h_q_f", half, int8_t, float)
 GEMM_INST("gemm_h_q_h", half, int8_t, half)
 
-// Grouped expert GEMM: every (expert, 64-row block) of the routed rows in one dispatch.
+// Grouped expert GEMM: every (expert, 32-row block) of the routed rows in one dispatch.
 // tiles[y] = (expert, first row, rows); A rows and D rows are in expert order, W is the stacked
 // [experts][n][k] matrix with per-row scales [experts][n]. Grid: (ceil(n / 128), tiles) of 128.
 template <typename WT, typename DT>
-kernel void gemm_grouped(constant GemmArgs &p [[buffer(0)]],
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void gemm_grouped(constant GemmArgs &p [[buffer(0)]],
                          device half *A [[buffer(1)]],
                          device WT *W [[buffer(2)]],
                          device const float *scale [[buffer(3)]],
                          device const int4 *tiles [[buffer(4)]],
                          device DT *D [[buffer(5)]],
                          uint2 tile [[threadgroup_position_in_grid]]) {
-    constexpr int TM = 64, TN = 128;
+    constexpr int TM = 32, TN = 128;
     const int4 t = tiles[tile.y];
     const int e = t.x, row0 = t.y, rows = t.z;
     auto a = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
@@ -291,76 +293,6 @@ kernel void vision_concat(device const float *clip [[buffer(0)]],
     out[ulong(row) * 2048 + c] = half(v);
 }
 
-// ---------------------------------------------------------------------------------------------
-// SAM windowed attention with decomposed relative positions.
-// qkv: [16384][2304] half ([q | k | v], 12 heads x 64). Tokens outside the 128 grid (the window
-// padding to 140) were zeros before the qkv projection, so their keys and values are the bias.
-// Grid: (windows^2, heads) threadgroups of 224 threads, one query per thread.
-// ---------------------------------------------------------------------------------------------
-
-kernel void sam_window_attn(constant SamAttnArgs &p [[buffer(0)]],
-                            device const half *qkv [[buffer(1)]],
-                            device const float *qkv_bias [[buffer(2)]],
-                            device const float *rel_h [[buffer(3)]],   // [27][64]
-                            device const float *rel_w [[buffer(4)]],
-                            device half *out [[buffer(5)]],            // [16384][768]
-                            uint2 tg [[threadgroup_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]]) {
-    const int W = p.window, G = p.grid;
-    const int wr = int(tg.x) / p.windows, wc = int(tg.x) % p.windows, h = int(tg.y);
-    const int wy = int(tid) / W, wx = int(tid) % W;
-    const int Y = wr * W + wy, X = wc * W + wx;
-    const bool live = int(tid) < W * W && Y < G && X < G;
-    constexpr int D = 64;
-    const int C = p.heads * D;
-    float q[D];
-    if (live) {
-        device const half *qp = qkv + ulong(Y * G + X) * (3 * C) + h * D;
-        UNROLL for (int d = 0; d < D; ++d) q[d] = float(qp[d]);
-    } else {
-        UNROLL for (int d = 0; d < D; ++d) q[d] = 0.0f;
-    }
-    float rh[14], rw[14];
-    for (int kk = 0; kk < W; ++kk) {
-        device const float *a = rel_h + (wy - kk + W - 1) * D;
-        device const float *b = rel_w + (wx - kk + W - 1) * D;
-        float sa = 0.0f, sb = 0.0f;
-        UNROLL for (int d = 0; d < D; ++d) { sa += q[d] * a[d]; sb += q[d] * b[d]; }
-        rh[kk] = sa;
-        rw[kk] = sb;
-    }
-    float m = -INFINITY, l = 0.0f, acc[D];
-    UNROLL for (int d = 0; d < D; ++d) acc[d] = 0.0f;
-    for (int j = 0; j < W * W; ++j) {
-        const int ky = j / W, kx = j % W;
-        const int KY = wr * W + ky, KX = wc * W + kx;
-        float s = 0.0f;
-        if (KY < G && KX < G) {
-            device const half *kp = qkv + ulong(KY * G + KX) * (3 * C) + C + h * D;
-            UNROLL for (int d = 0; d < D; ++d) s += q[d] * float(kp[d]);
-        } else {
-            device const float *kb = qkv_bias + C + h * D;
-            UNROLL for (int d = 0; d < D; ++d) s += q[d] * kb[d];
-        }
-        s = s * p.scale + rh[ky] + rw[kx];
-        const float mn = max(m, s);
-        const float corr = precise::exp(m - mn), pj = precise::exp(s - mn);
-        l = l * corr + pj;
-        if (KY < G && KX < G) {
-            device const half *vp = qkv + ulong(KY * G + KX) * (3 * C) + 2 * C + h * D;
-            UNROLL for (int d = 0; d < D; ++d) acc[d] = acc[d] * corr + pj * float(vp[d]);
-        } else {
-            device const float *vb = qkv_bias + 2 * C + h * D;
-            UNROLL for (int d = 0; d < D; ++d) acc[d] = acc[d] * corr + pj * vb[d];
-        }
-        m = mn;
-    }
-    if (!live) return;
-    device half *op = out + ulong(Y * G + X) * C + h * D;
-    const float inv = 1.0f / l;
-    UNROLL for (int d = 0; d < D; ++d) op[d] = half(acc[d] * inv);
-}
-
 // relh[h][q][ky] = q . Rh[qy - ky + G - 1], relw[h][q][kx] = q . Rw[qx - kx + G - 1] (SAM global).
 kernel void sam_relpos(constant AttnArgs &p [[buffer(0)]],
                        device const half *qkv [[buffer(1)]],
@@ -382,71 +314,14 @@ kernel void sam_relpos(constant AttnArgs &p [[buffer(0)]],
     relw[o] = sb;
 }
 
-// Dense attention, head dim 64, one query per thread, keys streamed in blocks of 32.
-// qkv: [tokens][ld] half ([q | k | v]). Grid: (ceil(tokens / 64), heads) of 64 threads.
-kernel void attn_d64(constant AttnArgs &p [[buffer(0)]],
-                     device const half *qkv [[buffer(1)]],
-                     device const float *relh [[buffer(2)]],
-                     device const float *relw [[buffer(3)]],
-                     device half *out [[buffer(4)]],
-                     uint2 tg [[threadgroup_position_in_grid]],
-                     uint tid [[thread_index_in_threadgroup]]) {
-    constexpr int D = 64, B = 32;
-    const int q = int(tg.x) * 64 + int(tid), h = int(tg.y);
-    const bool live = q < p.tokens;
-    const int C = p.heads * D;
-    float qv[D];
-    device const half *qp = qkv + ulong(live ? q : 0) * p.ld + h * D;
-    UNROLL for (int d = 0; d < D; ++d) qv[d] = float(qp[d]) * p.scale;
-    device const float *rh = relh + (ulong(h) * p.tokens + (live ? q : 0)) * p.grid;
-    device const float *rw = relw + (ulong(h) * p.tokens + (live ? q : 0)) * p.grid;
-    float m = -INFINITY, l = 0.0f, acc[D];
-    UNROLL for (int d = 0; d < D; ++d) acc[d] = 0.0f;
-    for (int j0 = 0; j0 < p.tokens; j0 += B) {
-        const int nb = min(B, p.tokens - j0);
-        float s[B];
-        float bm = -INFINITY;
-        for (int j = 0; j < nb; ++j) {
-            device const half4 *kp = (device const half4 *)(qkv + ulong(j0 + j) * p.ld + C + h * D);
-            float acc_s = 0.0f;
-            UNROLL for (int d = 0; d < D / 4; ++d) {
-                const float4 k4 = float4(kp[d]);
-                acc_s += qv[4 * d] * k4.x + qv[4 * d + 1] * k4.y + qv[4 * d + 2] * k4.z + qv[4 * d + 3] * k4.w;
-            }
-            if (p.rel) acc_s += rh[(j0 + j) / p.grid] + rw[(j0 + j) % p.grid];
-            s[j] = acc_s;
-            bm = max(bm, acc_s);
-        }
-        const float mn = max(m, bm);
-        const float corr = precise::exp(m - mn);
-        l *= corr;
-        UNROLL for (int d = 0; d < D; ++d) acc[d] *= corr;
-        for (int j = 0; j < nb; ++j) {
-            const float pj = precise::exp(s[j] - mn);
-            l += pj;
-            device const half4 *vp = (device const half4 *)(qkv + ulong(j0 + j) * p.ld + 2 * C + h * D);
-            UNROLL for (int d = 0; d < D / 4; ++d) {
-                const float4 v4 = float4(vp[d]);
-                acc[4 * d] += pj * v4.x;
-                acc[4 * d + 1] += pj * v4.y;
-                acc[4 * d + 2] += pj * v4.z;
-                acc[4 * d + 3] += pj * v4.w;
-            }
-        }
-        m = mn;
-    }
-    if (!live) return;
-    device half *op = out + ulong(q) * C + h * D;
-    const float inv = 1.0f / l;
-    UNROLL for (int d = 0; d < D; ++d) op[d] = half(acc[d] * inv);
-}
-
 // Dense attention on the tensor units, head dim 64: SAM global layers (with the decomposed
-// relative positions relh[h][q][ky] + relw[h][q][kx] on the 128 grid) and CLIP (rel = 0).
+// relative positions relh[h][q][ky] + relw[h][q][kx] on the 128 grid), CLIP (rel = 0) and, as
+// attn_window64, SAM's 14 x 14 windows.
 // One threadgroup per 16 queries of one head; its 4 simdgroups take every 4th block of 64 keys,
 // each with its own online softmax, then merge. S = (q . k) * scale + bias in FP32, P rounds to
 // half for P . V, the row sum adds the same half P. qkv: [tokens][ld] half ([q | k | v]).
-// Grid: (ceil(tokens / 16), heads) threadgroups of 128.
+// Grid: (ceil(tokens / 16), heads) threadgroups of 128; windows: (100 * 13, heads), qkv laid out
+// window by window (sam_window_part), relh and relw the [27][64] tables.
 namespace fa {
 constant constexpr int BQ = 16, BK = 64, HD = 64;
 constant constexpr auto kS = matmul2d_descriptor(BQ, BK, HD, false, true, false);
@@ -455,24 +330,35 @@ constant constexpr auto kO = matmul2d_descriptor(BQ, HD, BK, false, false, false
 using DevH = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
 }
 
+template <bool WIN>
 [[kernel, max_total_threads_per_threadgroup(128)]]
-void attn_flash64(constant AttnArgs &p [[buffer(0)]],
-                  device half *qkv [[buffer(1)]],
-                  device const float *relh [[buffer(2)]],
-                  device const float *relw [[buffer(3)]],
-                  device half *out [[buffer(4)]],
-                  uint2 tg [[threadgroup_position_in_grid]],
-                  uint tid [[thread_index_in_threadgroup]],
-                  ushort sg [[simdgroup_index_in_threadgroup]],
-                  ushort lane [[thread_index_in_simdgroup]]) {
+void flash64(constant AttnArgs &p [[buffer(0)]], device half *qkv [[buffer(1)]],
+             device const float *relh [[buffer(2)]], device const float *relw [[buffer(3)]],
+             device half *out [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+             uint tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+             ushort lane [[thread_index_in_simdgroup]]) {
     using namespace fa;
-    const int h = int(tg.y), r0 = int(tg.x) * BQ, nq = min(BQ, p.tokens - r0), C = p.heads * HD;
+    constexpr int WW = 14, WT = WW * WW, WQ = (WT + BQ - 1) / BQ;   // window side, tokens, query tiles
+    const int win = WIN ? int(tg.x) / WQ : 0;
+    const int h = int(tg.y), r0 = (WIN ? int(tg.x) % WQ : int(tg.x)) * BQ, C = p.heads * HD;
+    if (WIN) qkv += ulong(win) * WT * p.ld;
+    const int tokens = WIN ? WT : p.tokens, nq = min(BQ, tokens - r0);
     threadgroup float scratch[2 * BQ * 128];   // relh and relw rows, then the four partial outputs
     threadgroup float (*bias_h)[128] = (threadgroup float (*)[128])&scratch[0];
     threadgroup float (*bias_w)[128] = (threadgroup float (*)[128])&scratch[BQ * 128];
     threadgroup half prob[4][BQ][BK];
     threadgroup float rowMax[4][BQ], rowM[4][BQ], rowL[4][BQ], rowC[4][BQ];
-    if (p.rel) {
+    if (WIN) {
+        // bias_h[r][ky] = q . Rh[qy - ky + 13], bias_w[r][kx] = q . Rw[qx - kx + 13]
+        for (int i = tid; i < BQ * 2 * WW; i += 128) {
+            const int r = i / (2 * WW), j = i % (2 * WW), kk = j % WW, qi = min(r0 + r, WT - 1);
+            device const half *qp = qkv + ulong(qi) * p.ld + h * HD;
+            device const float *t = j < WW ? relh + (qi / WW - kk + WW - 1) * HD : relw + (qi % WW - kk + WW - 1) * HD;
+            float acc = 0.0f;
+            for (int d = 0; d < HD; ++d) acc += float(qp[d]) * t[d];
+            if (j < WW) bias_h[r][kk] = acc; else bias_w[r][kk] = acc;
+        }
+    } else if (p.rel) {
         for (int i = tid; i < BQ * 128; i += 128) {
             const int r = i / 128, c = i % 128;
             const ulong o = (ulong(h) * p.tokens + min(r0 + r, p.tokens - 1)) * 128 + c;
@@ -491,10 +377,27 @@ void attn_flash64(constant AttnArgs &p [[buffer(0)]],
     auto cO = opO.get_destination_cooperative_tensor<no_as<decltype(cP)>, DevH, float>();
     UNROLL for (ushort e = 0; e < cO.get_capacity(); ++e)
         if (cO.is_valid_element(e)) cO[e] = 0.0f;
+    // Where the layouts allow (M5), the running max, scale and sum of each row stay in registers:
+    // row tensors reach their elements through map_iterator, and P goes straight from the score
+    // tile into the P . V operand. Elsewhere rows go through threadgroup memory.
+    auto cM = cMax, cC = cMax, cL = cMax, cSum = cMax;
+    auto cCo = opO.get_row_reduction_destination_cooperative_tensor<no_as<decltype(cP)>, DevH, float>();
+    bool direct = is_iterator_compatible(cS, cM) && is_iterator_compatible(cO, cCo) &&
+                  cS.get_capacity() == cP.get_capacity() && cM.get_capacity() == cCo.get_capacity();
+    UNROLL for (ushort e = 0; e < cS.get_capacity(); ++e) {
+        const auto a = cS.get_multidimensional_index(e), b = cP.get_multidimensional_index(e);
+        direct = direct && cS.is_valid_element(e) == cP.is_valid_element(e) && a[0] == b[0] && a[1] == b[1];
+    }
+    UNROLL for (ushort i = 0; i < cM.get_capacity(); ++i) {
+        direct = direct && cM.is_valid_element(i) == cCo.is_valid_element(i) &&
+                 cM.get_multidimensional_index(i)[0] == cCo.get_multidimensional_index(i)[0];
+        cM[i] = -FLT_MAX;
+        cL[i] = 0.0f;
+    }
     const float l2e = M_LOG2E_F, sc = p.scale * M_LOG2E_F;
     DevH tQ(qkv + ulong(r0) * p.ld + h * HD, dextents<int32_t, 2>(HD, nq), array<int32_t, 2>{1, p.ld});
-    for (int k0 = int(sg) * BK; k0 < p.tokens; k0 += 4 * BK) {
-        const int nk = min(BK, p.tokens - k0);
+    for (int k0 = int(sg) * BK; k0 < tokens; k0 += 4 * BK) {
+        const int nk = min(BK, tokens - k0);
         DevH tK(qkv + ulong(k0) * p.ld + C + h * HD, dextents<int32_t, 2>(HD, nk), array<int32_t, 2>{1, p.ld});
         opS.run(tQ, tK, cS);
         const int ky = k0 >> 7, kx0 = k0 & 127;
@@ -503,10 +406,36 @@ void attn_flash64(constant AttnArgs &p [[buffer(0)]],
             const auto xy = cS.get_multidimensional_index(e);
             const int col = xy[0], r = xy[1];
             float v = cS[e] * sc;
-            if (p.rel) v += (bias_h[r][ky] + bias_w[r][kx0 + col]) * l2e;
+            if (WIN) v += (bias_h[r][(k0 + col) / WW] + bias_w[r][(k0 + col) % WW]) * l2e;
+            else if (p.rel) v += (bias_h[r][ky] + bias_w[r][kx0 + col]) * l2e;
             cS[e] = (r < nq && col < nk) ? v : -INFINITY;
         }
         reduce_rows(cS, cMax, reduction_operation::max, -FLT_MAX);
+        DevH tV(qkv + ulong(k0) * p.ld + 2 * C + h * HD, dextents<int32_t, 2>(HD, nk), array<int32_t, 2>{1, p.ld});
+        if (direct) {
+            UNROLL for (ushort i = 0; i < cM.get_capacity(); ++i) {
+                if (!cM.is_valid_element(i)) continue;
+                const float newM = max(cM[i], cMax[i]);
+                cC[i] = precise::exp2(cM[i] - newM);
+                cM[i] = newM;
+            }
+            UNROLL for (ushort e = 0; e < cS.get_capacity(); ++e) {
+                if (!cS.is_valid_element(e)) continue;
+                const half pv = half(precise::exp2(cS[e] - *cM.map_iterator(cS.get_iterator(e))));
+                cS[e] = float(pv);
+                cP[e] = pv;
+            }
+            reduce_rows(cS, cSum, reduction_operation::sum, 0.0f);
+            UNROLL for (ushort i = 0; i < cM.get_capacity(); ++i) {
+                if (!cM.is_valid_element(i)) continue;
+                cL[i] = fma(cL[i], cC[i], cSum[i]);
+                cCo[i] = cC[i];
+            }
+            UNROLL for (ushort e = 0; e < cO.get_capacity(); ++e)
+                if (cO.is_valid_element(e)) cO[e] *= *cCo.map_iterator(cO.get_iterator(e));
+            opO.run(cP, tV, cO);
+            continue;
+        }
         tensor<threadgroup float, dextents<int32_t, 1>, tensor_inline> tMax(&rowMax[sg][0], dextents<int32_t, 1>(BQ));
         cMax.store(tMax);
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -538,9 +467,14 @@ void attn_flash64(constant AttnArgs &p [[buffer(0)]],
             const auto xy = cO.get_multidimensional_index(e);
             cO[e] *= rowC[sg][xy[1]];
         }
-        DevH tV(qkv + ulong(k0) * p.ld + 2 * C + h * HD, dextents<int32_t, 2>(HD, nk), array<int32_t, 2>{1, p.ld});
         opO.run(cP, tV, cO);
         simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (direct) {
+        tensor<threadgroup float, dextents<int32_t, 1>, tensor_inline> tM(&rowM[sg][0], dextents<int32_t, 1>(BQ));
+        tensor<threadgroup float, dextents<int32_t, 1>, tensor_inline> tL(&rowL[sg][0], dextents<int32_t, 1>(BQ));
+        cM.store(tM);
+        cL.store(tL);
     }
     // merge the four key quarters: partial O into the bias rows, then one output per thread pair
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -563,8 +497,30 @@ void attn_flash64(constant AttnArgs &p [[buffer(0)]],
             L = fma(rowL[s][r], c, L);
             acc = fma(part[s][r][d], c, acc);
         }
-        out[ulong(r0 + r) * C + h * HD + d] = half(acc / L);
+        int row = r0 + r;
+        if (WIN) {
+            const int Y = (win / 10) * WW + row / WW, X = (win % 10) * WW + row % WW;
+            if (Y >= 128 || X >= 128) continue;   // window padding
+            row = Y * 128 + X;
+        }
+        out[ulong(row) * C + h * HD + d] = half(acc / L);
     }
+}
+
+template [[host_name("attn_flash64")]] kernel void flash64<false>(
+    constant AttnArgs &, device half *, device const float *, device const float *, device half *, uint2, uint, ushort, ushort);
+template [[host_name("attn_window64")]] kernel void flash64<true>(
+    constant AttnArgs &, device half *, device const float *, device const float *, device half *, uint2, uint, ushort, ushort);
+
+// SAM's 128 x 128 qkv rows regrouped window by window: [100][196][2304], rows past the grid (the
+// window padding to 140) take the projection bias, as zero inputs would.
+kernel void sam_window_part(device const half *qkv [[buffer(0)]],
+                            device const float *bias [[buffer(1)]],
+                            device half *part [[buffer(2)]],
+                            uint3 gid [[thread_position_in_grid]]) {
+    const int c = int(gid.x), i = int(gid.y), w = int(gid.z);
+    const int Y = (w / 10) * 14 + i / 14, X = (w % 10) * 14 + i % 14;
+    part[(ulong(w) * 196 + i) * 2304 + c] = Y < 128 && X < 128 ? qkv[ulong(Y * 128 + X) * 2304 + c] : half(bias[c]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -616,7 +572,7 @@ static inline float kv_inv(float amax) { return amax > 0.0f ? 127.0f / amax : 0.
 kernel void lm_rope_kv(constant LmArgs &p [[buffer(0)]],
                        device const float *qkv [[buffer(1)]],
                        device const float2 *rope [[buffer(2)]],
-                       device half *kcache [[buffer(3)]],
+                       device half *kprompt [[buffer(3)]],     // [layers][heads][tokens][128]
                        device char *vcache [[buffer(4)]],
                        device float *q_out [[buffer(5)]],
                        device float *vscale [[buffer(6)]],
@@ -640,9 +596,10 @@ kernel void lm_rope_kv(constant LmArgs &p [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float va = max(red[0], red[1]);
     const ulong r = (ulong(p.layer) * 10 + h) * p.max_ctx + pos, base = r * 128;
+    const ulong kbase = ((ulong(p.layer) * 10 + h) * p.tokens + pos) * 128;
     const float vi = kv_inv(va);
-    kcache[base + i] = half(kl);
-    kcache[base + 64 + i] = half(kh);
+    kprompt[kbase + i] = half(kl);
+    kprompt[kbase + 64 + i] = half(kh);
     vcache[base + i] = kv_q8(vl, vi);
     vcache[base + 64 + i] = kv_q8(vh, vi);
     if (i == 0) vscale[r] = va / 127.0f;
@@ -704,12 +661,22 @@ template [[host_name("dec_qkv_h")]] kernel void dec_qkv<half>(constant LmArgs &,
 // accumulator, running max and sum so the decode split can merge chunks.
 struct AttnPartial { float4 acc; float m, l; };
 
-struct KvRows { device const half *k; device const char *v; device const float *vs; };
+// One head's cache. The prompt's keys (positions < prompt, the picture) stay F16 and meet the
+// plain query q. Generated keys are turned by the unnormalized 128-point Hadamard H (H^T H = 128 I)
+// and stored in int8 with a scale per row, so they meet the rotated query qr: qr . (H k) = 128 q . k.
+// The current position's key comes unrotated in F32 (kcur). Values are int8 with a scale per row.
+struct KvRows {
+    device const half *kp; int prompt;
+    device const char *k; device const float *ks;
+    device const char *v; device const float *vs;
+};
 
-static inline AttnPartial attend(device const float *q, KvRows kv, int k0, int k1, int cur,
+template <typename QR>
+static inline AttnPartial attend(QR qr, device const float *q, KvRows kv, int k0, int k1, int cur,
                                  device const float *kcur, device const float *vcur, ushort lane) {
     AttnPartial r = {float4(0.0f), -INFINITY, 0.0f};
     const float scale = 0.088388347648318441f;  // 128^-0.5
+    const float rscale = scale / 128.0f;
     for (int j0 = k0; j0 < k1; j0 += 32) {
         const int j = j0 + lane;
         float s = -INFINITY, vs = 1.0f;
@@ -718,8 +685,8 @@ static inline AttnPartial attend(device const float *q, KvRows kv, int k0, int k
             UNROLL for (int d = 0; d < 32; ++d)
                 acc += dot(*(device const float4 *)(q + 4 * d), *(device const float4 *)(kcur + 4 * d));
             s = acc * scale;
-        } else if (j < k1) {
-            device const half4 *kp = (device const half4 *)(kv.k + ulong(j) * 128);
+        } else if (j < k1 && j < kv.prompt) {
+            device const half4 *kp = (device const half4 *)(kv.kp + ulong(j) * 128);
             float acc = 0.0f;
             UNROLL for (int d = 0; d < 32; ++d) {
                 const float4 k4 = float4(kp[d]);
@@ -727,6 +694,12 @@ static inline AttnPartial attend(device const float *q, KvRows kv, int k0, int k
                 acc += dot(qd, k4);
             }
             s = acc * scale;
+            vs = kv.vs[j];
+        } else if (j < k1) {
+            device const char4 *kp = (device const char4 *)(kv.k + ulong(j) * 128);
+            float acc = 0.0f;
+            UNROLL for (int d = 0; d < 32; ++d) acc += dot(float4(qr[4 * d], qr[4 * d + 1], qr[4 * d + 2], qr[4 * d + 3]), float4(kp[d]));
+            s = acc * kv.ks[j] * rscale;
             vs = kv.vs[j];
         }
         const float bm = simd_max(s);
@@ -761,7 +734,7 @@ static inline AttnPartial attend(device const float *q, KvRows kv, int k0, int k
 // Prefill: grid (tokens, 10) simdgroups as threadgroups of 32.
 kernel void lm_attn_prefill(constant LmArgs &p [[buffer(0)]],
                             device const float *q [[buffer(1)]],
-                            device const half *kcache [[buffer(2)]],
+                            device const half *kprompt [[buffer(2)]],
                             device const char *vcache [[buffer(3)]],
                             device const float *vscale [[buffer(4)]],
                             device half *out [[buffer(5)]],
@@ -772,8 +745,9 @@ kernel void lm_attn_prefill(constant LmArgs &p [[buffer(0)]],
     const int pos = p.pos0 + t;
     device const float *qp = q + ulong(t) * 1280 + h * 128;
     const ulong rows = (ulong(p.layer) * 10 + h) * p.max_ctx;
-    const KvRows kv = {kcache + rows * 128, vcache + rows * 128, vscale + rows};
-    const AttnPartial r = attend(qp, kv, 0, pos + 1, -1, nullptr, nullptr, lane);
+    const KvRows kv = {kprompt + (ulong(p.layer) * 10 + h) * p.tokens * 128, p.tokens, nullptr, nullptr,
+                       vcache + rows * 128, vscale + rows};
+    const AttnPartial r = attend(qp, qp, kv, 0, pos + 1, -1, nullptr, nullptr, lane);
     *(device half4 *)(out + ulong(t) * 1280 + h * 128 + lane * 4) = half4(r.acc / r.l);
 }
 
@@ -1105,21 +1079,38 @@ template [[host_name("lm_embed_token_h")]] kernel void lm_embed_token<half>(cons
 // Grid: (chunks, 10) threadgroups of 32 (one simdgroup); chunk c covers keys [c*len, (c+1)*len).
 kernel void lm_attn_decode(constant DecodeArgs &p [[buffer(0)]],
                            device const float *q [[buffer(1)]],      // [1280]
-                           device const half *kcache [[buffer(2)]],
+                           device const char *kcache [[buffer(2)]],
                            device const char *vcache [[buffer(3)]],
                            device const float *vscale [[buffer(4)]],
                            device const float *kvcur [[buffer(5)]],  // [k | v] of p.pos
                            device float *part [[buffer(6)]],         // [10][chunks][130]
+                           device const float *kscale [[buffer(7)]],
+                           device const half *kprompt [[buffer(8)]],
                            uint2 tg [[threadgroup_position_in_grid]],
                            ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float qr[128];
     const int c = int(tg.x), h = int(tg.y);
+    {
+        // lane holds dims lane + 32 b; bits 5 and 6 of the index within the lane, 0 to 4 across lanes
+        float4 v = float4(q[h * 128 + lane], q[h * 128 + 32 + lane], q[h * 128 + 64 + lane], q[h * 128 + 96 + lane]);
+        v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+        v = float4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+        UNROLL for (ushort m = 1; m < 32; m <<= 1) {
+            const float4 o = simd_shuffle_xor(v, m);
+            v = (lane & m) ? o - v : v + o;
+        }
+        qr[lane] = v.x; qr[32 + lane] = v.y; qr[64 + lane] = v.z; qr[96 + lane] = v.w;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int keys = p.pos + 1;
     const int len = (keys + p.chunks - 1) / p.chunks;
     const int k0 = c * len, k1 = min(keys, k0 + len);
     const ulong rows = (ulong(p.layer) * 10 + h) * p.max_ctx;
-    const KvRows kv = {kcache + rows * 128, vcache + rows * 128, vscale + rows};
+    const KvRows kv = {kprompt + (ulong(p.layer) * 10 + h) * p.prompt * 128, p.prompt, kcache + rows * 128, kscale + rows,
+                       vcache + rows * 128, vscale + rows};
     AttnPartial r = {float4(0.0f), -INFINITY, 0.0f};
-    if (k0 < k1) r = attend(q + h * 128, kv, k0, k1, p.pos, kvcur + h * 128, kvcur + 1280 + h * 128, lane);
+    if (k0 < k1)
+        r = attend((threadgroup const float *)qr, q + h * 128, kv, k0, k1, p.pos, kvcur + h * 128, kvcur + 1280 + h * 128, lane);
     device float *o = part + (ulong(h) * p.chunks + c) * 130;
     *(device float4 *)(o + lane * 4) = r.acc;
     if (lane == 0) { o[128] = r.m; o[129] = r.l; }
@@ -1131,24 +1122,41 @@ kernel void lm_attn_merge(constant DecodeArgs &p [[buffer(0)]],
                           device const float *part [[buffer(1)]],
                           device float *out [[buffer(2)]],
                           device const float *kvcur [[buffer(3)]],
-                          device half *kcache [[buffer(4)]],
+                          device char *kcache [[buffer(4)]],
                           device char *vcache [[buffer(5)]],
                           device float *vscale [[buffer(6)]],
+                          device float *kscale [[buffer(7)]],
                           uint h [[threadgroup_position_in_grid]],
                           uint d [[thread_index_in_threadgroup]]) {
     threadgroup float w[256];
     threadgroup float red[32];
-    threadgroup float qred[4];
+    threadgroup float qred[8];
+    threadgroup float kx[128];
     {
+        // the key turned by H as lm_attn_decode turns the query: bits 0 to 4 across lanes, 5 and 6 across simdgroups
+        const ushort lane = ushort(d & 31);
+        float k = kvcur[h * 128 + d];
+        UNROLL for (ushort m = 1; m < 32; m <<= 1) {
+            const float o = simd_shuffle_xor(k, m);
+            k = (lane & m) ? o - k : k + o;
+        }
+        kx[d] = k;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        k = (d & 32) ? kx[d ^ 32] - k : k + kx[d ^ 32];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        kx[d] = k;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        k = (d & 64) ? kx[d ^ 64] - k : k + kx[d ^ 64];
         const float vx = kvcur[1280 + h * 128 + d];
-        const float vm = simd_max(abs(vx));
-        if ((d & 31) == 0) qred[d >> 5] = vm;
+        const float vm = simd_max(abs(vx)), km = simd_max(abs(k));
+        if (lane == 0) { qred[d >> 5] = vm; qred[4 + (d >> 5)] = km; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float va = max(max(qred[0], qred[1]), max(qred[2], qred[3]));
+        const float ka = max(max(qred[4], qred[5]), max(qred[6], qred[7]));
         const ulong r = (ulong(p.layer) * 10 + h) * p.max_ctx + p.pos;
-        kcache[r * 128 + d] = half(kvcur[h * 128 + d]);
+        kcache[r * 128 + d] = kv_q8(k, kv_inv(ka));
         vcache[r * 128 + d] = kv_q8(vx, kv_inv(va));
-        if (d == 0) vscale[r] = va / 127.0f;
+        if (d == 0) { vscale[r] = va / 127.0f; kscale[r] = ka / 127.0f; }
     }
     device const float *ph = part + ulong(h) * p.chunks * 130;
     float m = -INFINITY;
@@ -1199,32 +1207,96 @@ kernel void lm_pick(constant DecodeArgs &p [[buffer(0)]],
     float best = -INFINITY;
     int idx = 0x7fffffff;
     if (p.temperature > 0.0f) {
-        // Sampling draws from the top_k logits, like Transformers' default top_k. Each thread keeps
-        // its 8 largest (the top 50 of 129,280 never put 9 in one thread's 126), the cut is found
-        // by bisection between the largest logit and 64 below it, then Gumbel-max over the kept.
+        // Sampling draws from the top_k logits, like Transformers' default top_k: the kept set is the
+        // union of each thread's 8 largest logits (the top 50 of 129,280 never put 9 in one thread's
+        // 126), cut by the bisection between the largest kept logit and 64 below it that stops where
+        // fewer than top_k kept logits lie above. A count >= top_k at `mid` means the top_k-th
+        // largest kept logit is >= mid, so the bisection needs only that logit. Each thread maximum
+        // is kept, which bounds that logit from below; the lists are built only from logits above
+        // the bound (they agree with the full lists there, and the cut lies above it), then merged
+        // per simdgroup and across simdgroups. Then Gumbel-max over the kept logits above the cut.
+        threadgroup float sgtop[32][64];
+        const int kk = min(p.top_k, 64);
+        float tmax = -INFINITY;
+        for (int i0 = tid; i0 < vocab; i0 += 16 * 1024) {
+            float vb[16];
+            UNROLL for (int u = 0; u < 16; ++u) vb[u] = i0 + u * 1024 < vocab ? logits[i0 + u * 1024] : -INFINITY;
+            UNROLL for (int u = 0; u < 16; ++u) tmax = max(tmax, vb[u]);
+        }
+        // the top_k-th largest thread maximum
+        {
+            float head = tmax;
+            for (int n = 0; n < kk; ++n) {
+                const float top = simd_max(head);
+                const ushort who = simd_min(head == top ? lane : ushort(32));
+                if (lane == who) head = -INFINITY;
+                if (lane == 0) sgtop[sg][n] = top;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            int at = 0;
+            float kth = -INFINITY;
+            for (int n = 0; n < kk; ++n) {
+                const float head = at < kk ? sgtop[lane][at] : -INFINITY;
+                const float top = simd_max(head);
+                const ushort who = simd_min(head == top ? lane : ushort(32));
+                if (lane == who) ++at;
+                kth = top;
+            }
+            if (lane == 0) red[2] = kth;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float floor_kept = red[2] - 1e-3f;
         float tv[8];
         int ti[8];
         UNROLL for (int j = 0; j < 8; ++j) { tv[j] = -INFINITY; ti[j] = 0; }
-        for (int i = tid; i < vocab; i += 1024) {
-            float v = logits[i];
-            int k = i;
-            UNROLL for (int j = 0; j < 8; ++j) {
-                if (v > tv[j]) {
-                    const float tvj = tv[j]; const int tij = ti[j];
-                    tv[j] = v; ti[j] = k; v = tvj; k = tij;
+        for (int i0 = tid; i0 < vocab; i0 += 16 * 1024) {
+            float vb[16];
+            UNROLL for (int u = 0; u < 16; ++u) vb[u] = i0 + u * 1024 < vocab ? logits[i0 + u * 1024] : -INFINITY;
+            UNROLL for (int u = 0; u < 16; ++u) {
+                float v = vb[u];
+                if (!(v >= floor_kept && v > tv[7])) continue;
+                int k = i0 + u * 1024;
+                UNROLL for (int j = 0; j < 8; ++j) {
+                    if (v > tv[j]) {
+                        const float tvj = tv[j]; const int tij = ti[j];
+                        tv[j] = v; ti[j] = k; v = tvj; k = tij;
+                    }
                 }
             }
         }
-        float mx = simd_max(tv[0]);
-        if (lane == 0) bv[sg] = mx;
+        {
+            int at = 0;
+            for (int n = 0; n < kk; ++n) {
+                float head = -INFINITY;
+                UNROLL for (int j = 0; j < 8; ++j) head = at == j ? tv[j] : head;
+                const float top = simd_max(head);
+                const ushort who = simd_min(head == top ? lane : ushort(32));
+                if (lane == who) ++at;
+                if (lane == 0) sgtop[sg][n] = top;
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        mx = simd_max(bv[lane]);
+        if (sg == 0) {
+            int at = 0;
+            float mx = -INFINITY, kth = -INFINITY;
+            for (int n = 0; n < kk; ++n) {
+                const float head = at < kk ? sgtop[lane][at] : -INFINITY;
+                const float top = simd_max(head);
+                const ushort who = simd_min(head == top ? lane : ushort(32));
+                if (lane == who) ++at;
+                if (n == 0) mx = top;
+                kth = top;
+            }
+            if (lane == 0) { red[0] = mx; red[1] = kth; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float mx = red[0], kth = red[1];
         float lo = mx - 64.0f, hi = mx;
         for (int it = 0; it < 20; ++it) {
             const float mid = 0.5f * (lo + hi);
-            float n = 0.0f;
-            UNROLL for (int j = 0; j < 8; ++j) n += tv[j] >= mid ? 1.0f : 0.0f;
-            if (tg_sum(n, red, tid, 1024) >= float(p.top_k)) lo = mid; else hi = mid;
+            if (kth >= mid) lo = mid; else hi = mid;
         }
         UNROLL for (int j = 0; j < 8; ++j) {
             if (tv[j] < lo) continue;
@@ -1232,9 +1304,10 @@ kernel void lm_pick(constant DecodeArgs &p [[buffer(0)]],
             if (v > best || (v == best && ti[j] < idx)) { best = v; idx = ti[j]; }
         }
     } else {
-        for (int i = tid; i < vocab; i += 1024) {
-            const float v = logits[i];
-            if (v > best) { best = v; idx = i; }
+        for (int i0 = tid; i0 < vocab; i0 += 16 * 1024) {
+            float vb[16];
+            UNROLL for (int u = 0; u < 16; ++u) vb[u] = i0 + u * 1024 < vocab ? logits[i0 + u * 1024] : -INFINITY;
+            UNROLL for (int u = 0; u < 16; ++u) if (vb[u] > best) { best = vb[u]; idx = i0 + u * 1024; }
         }
     }
     float m = simd_max(best);
