@@ -145,9 +145,12 @@ struct Session {
 
     int prompt_tokens() const { return 1 + (grid * (grid + 1) + 1) + int(after.size()); }
 
-    // command recording
+    // command recording. Buffers are untracked, so consecutive command buffers would overlap on the
+    // GPU: each one waits for the event its predecessor signals.
     id<MTLCommandBuffer> cb = nil;
     id<MTLComputeCommandEncoder> enc = nil;
+    id<MTLEvent> order = nil;
+    uint64_t submitted = 0;
 
     std::unordered_map<std::string, id<MTLBuffer>> scratch;
 
@@ -175,11 +178,14 @@ struct Session {
     }
 
     void begin() {
+        if (!order) order = [dev newEvent];
         cb = [queue commandBufferWithUnretainedReferences];
+        if (submitted) [cb encodeWaitForEvent:order value:submitted];
         enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     }
     id<MTLCommandBuffer> submit() {
         [enc endEncoding];
+        [cb encodeSignalEvent:order value:++submitted];
         [cb commit];
         id<MTLCommandBuffer> done = cb;
         enc = nil;
@@ -748,13 +754,16 @@ extern "C" int usvg_trace_rgba8(usvg_session *s, const uint8_t *rgba, int width,
             consume(1);
             // Steps run in command buffers of `batch`, two in flight: the GPU never waits on the host.
             // Step k decodes tokens[k] into tokens[k + 1].
-            const int batch = 16;
+            // A dump runs its first steps one at a time and keeps their logits.
+            const int dump_steps = dump ? 4 : 0;
+            std::vector<float> step_logits;
             int encoded = 0;
             std::deque<std::pair<id<MTLCommandBuffer>, int>> inflight;
             while (!done && !stop) {
-                while (inflight.size() < 2 && encoded < budget - 1) {
+                const bool single = encoded < dump_steps;
+                while (inflight.size() < (single ? 1u : 2u) && encoded < budget - 1) {
                     S.begin();
-                    const int end = std::min(budget - 1, encoded + batch);
+                    const int end = std::min(budget - 1, encoded + (encoded < dump_steps ? 1 : 16));
                     for (int k = encoded; k < end; ++k) encode_step(S, s->L, k, prompt + k, temperature, seed);
                     inflight.emplace_back(S.submit(), end + 1);
                     encoded = end;
@@ -764,8 +773,14 @@ extern "C" int usvg_trace_rgba8(usvg_session *s, const uint8_t *rgba, int width,
                 inflight.pop_front();
                 [c waitUntilCompleted];
                 if (c.error) fail(std::string("GPU: ") + c.error.localizedDescription.UTF8String);
+                if (upto - 1 <= dump_steps) {
+                    const float *lg = (const float *)S.scratch.at("d.logits").contents;
+                    step_logits.insert(step_logits.end(), lg, lg + 129280);
+                }
                 consume(upto);
             }
+            if (dump && !step_logits.empty())
+                write_dump(s->dump_dir, "step_logits.f32", step_logits.data(), step_logits.size() * 4);
             for (auto &c : inflight) [c.first waitUntilCompleted];
             st.new_tokens = produced;
             st.decode_ms = ms_since(t0);

@@ -38,6 +38,14 @@ def main():
         r["argmax"] = [int(lg.argmax()), int(rl.argmax())]
         r["top5_overlap"] = len(set(np.argsort(-lg)[:5]) & set(np.argsort(-rl)[:5]))
         out["prefill_logits"] = r
+    if (d / "step_logits.f32").exists():
+        sl = np.fromfile(d / "step_logits.f32", dtype=np.float32).reshape(-1, 129280)
+        out["step_logits"] = []
+        for i, lg in enumerate(sl[: len(ref["step_logits"])]):
+            rl = ref["step_logits"][i]
+            r = rel(lg, rl)
+            r["argmax"] = [int(lg.argmax()), int(rl.argmax())]
+            out["step_logits"].append(r)
     if (d / "tokens.i32").exists():
         tk = np.fromfile(d / "tokens.i32", dtype=np.int32)
         rt = ref["tokens"]
